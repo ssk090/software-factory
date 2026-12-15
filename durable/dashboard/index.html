@@ -2635,6 +2635,21 @@
             ><span class="label">Quality</span
             ><span id="n-quality" class="count muted"></span>
           </button>
+          <button data-tab="decisions" title="Decisions">
+            <svg
+              class="ic"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 6h16M4 12h16M4 18h10" /></svg
+            ><span class="label">Decisions</span
+            ><span id="n-decisions" class="count muted"></span>
+          </button>
           <button data-tab="settings" title="Settings">
             <svg
               class="ic"
@@ -2817,6 +2832,23 @@
                 </thead>
                 <tbody id="sprint-rows"></tbody>
               </table>
+              <div class="bar" style="margin-top: 16px">
+                <h2>GitHub issues</h2>
+                <span class="grow"></span>
+                <span id="github-note" class="muted"></span>
+              </div>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Issue</th>
+                    <th>Assignee</th>
+                    <th>Labels</th>
+                    <th>Factory</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="github-rows"></tbody>
+              </table>
             </section>
             <section class="card" id="tab-runs" hidden>
               <div class="bar">
@@ -2829,6 +2861,39 @@
                   style="width: 260px"
                 /><button class="act primary" id="run-start">Plan spec</button
                 ><span class="auto-switch"></span>
+              </div>
+              <div class="approve" id="prompt-box">
+                <h3>Prompt a new ticket</h3>
+                <div class="bar">
+                  <input
+                    type="text"
+                    id="prompt-title"
+                    placeholder="Title (optional)"
+                    aria-label="Prompt ticket title"
+                    style="width: 260px"
+                  />
+                  <input
+                    type="file"
+                    id="prompt-files"
+                    multiple
+                    aria-label="Attach images or files"
+                  />
+                  <label
+                    ><input type="checkbox" id="prompt-clickup" /> Also
+                    create in ClickUp</label
+                  >
+                  <span class="grow"></span>
+                  <button class="act primary" id="prompt-send">
+                    Prompt
+                  </button>
+                </div>
+                <textarea
+                  id="prompt-text"
+                  rows="3"
+                  placeholder="Describe the change, the bug or the question. Attachments and images are saved in the ticket's run folder."
+                  aria-label="Prompt text"
+                ></textarea>
+                <div id="prompt-image-note" class="muted"></div>
               </div>
               <table>
                 <thead>
@@ -2900,6 +2965,29 @@
                 </table>
               </section>
             </div>
+            <section class="card" id="tab-decisions" hidden>
+              <div class="bar">
+                <h2>Decision ledger</h2>
+                <span class="grow"></span>
+                <span id="decisions-note" class="muted"></span>
+              </div>
+              <div class="bar">
+                <input type="text" id="dec-ticket" placeholder="Ticket" aria-label="Filter by ticket" style="width: 110px" />
+                <input type="text" id="dec-actor" placeholder="Actor" aria-label="Filter by actor" style="width: 120px" />
+                <select id="dec-kind" aria-label="Filter by kind">
+                  <option value="">All kinds</option>
+                  <option>approve</option><option>revise</option><option>steer</option><option>pause</option><option>resume</option><option>stop</option><option>model</option><option>route</option><option>repair</option><option>verdict</option><option>judge</option><option>merge</option><option>rule</option><option>retro</option><option>incident</option><option>settings</option>
+                </select>
+                <input type="text" id="dec-q" placeholder="Search text" aria-label="Search decisions" style="width: 200px" />
+                <button class="act" id="dec-search">Search</button>
+                <button class="act" id="dec-jsonl">Export JSONL</button>
+              </div>
+              <table>
+                <thead><tr><th>Time</th><th>Actor</th><th>Kind</th><th>Ticket</th><th>Decision</th><th>Summary</th></tr></thead>
+                <tbody id="decisions-rows"></tbody>
+              </table>
+              <pre id="decision-detail" class="live" hidden></pre>
+            </section>
             <section class="card" id="tab-settings" hidden>
               <div class="bar">
                 <h2>Models for each agent</h2>
@@ -2921,6 +3009,46 @@
                 </thead>
                 <tbody id="settings-rows"></tbody>
               </table>
+              <div class="bar" style="margin-top: 16px">
+                <h2>Lifecycle</h2>
+                <span class="grow"></span>
+                <span id="lifecycle-note" class="muted"></span>
+              </div>
+              <div id="lifecycle-body" class="muted"></div>
+              <div class="bar" style="margin-top: 16px">
+                <h2>Knowledge base</h2>
+                <span class="grow"></span>
+                <span id="kb-note" class="muted"></span>
+              </div>
+              <div class="bar">
+                <input
+                  type="text"
+                  id="kb-id"
+                  placeholder="id (e.g. refund-policy)"
+                  aria-label="Document id"
+                />
+                <input
+                  type="text"
+                  id="kb-title"
+                  placeholder="Title (optional)"
+                  aria-label="Document title"
+                />
+                <input
+                  type="file"
+                  id="kb-file"
+                  accept=".md,.markdown,.txt,text/plain,text/markdown"
+                  aria-label="Import a Markdown or text file"
+                />
+                <button class="act primary" id="kb-import">Import document</button>
+              </div>
+              <textarea
+                id="kb-content"
+                rows="4"
+                placeholder="Or paste Markdown or text here"
+                aria-label="Document content"
+              ></textarea>
+              <div id="kb-list" class="muted"></div>
+
             </section>
             <div id="tab-onboarding" hidden>
               <div class="bar">
@@ -3237,6 +3365,7 @@
       const STATE = {
         queued: ["queued", "warn"],
         running: ["running", "run"],
+        waiting_triage: ["triage ready: accept", "warn"],
         waiting_approval: ["spec ready: approve", "warn"],
         blocked: ["blocked", "bad"],
         in_review: ["PR ready", "ok"],
@@ -3359,6 +3488,7 @@
             "runs",
             "perf",
             "quality",
+            "decisions",
             "settings",
             "onboarding",
           ])
@@ -3368,6 +3498,7 @@
           if (tab === "sprint") loadSprint(false);
           if (tab === "perf") loadPerf();
           if (tab === "quality") loadQuality();
+          if (tab === "decisions") loadDecisions();
           if (tab === "onboarding") loadOnboarding();
           if (tab === "settings") loadSettings();
         });
@@ -3405,7 +3536,175 @@
           return;
         }
         drawSettings();
+        void loadLifecycle();
+        void loadKnowledge();
       }
+      let lifecycleData = null;
+      async function loadLifecycle() {
+        try {
+          lifecycleData = await api("/api/lifecycle");
+          drawLifecycle();
+        } catch (e) {
+          $("lifecycle-note").textContent = e.message;
+        }
+      }
+      function drawLifecycle() {
+        const d = lifecycleData;
+        if (!d) return;
+        $("lifecycle-note").textContent =
+          `${d.source} · ${d.phases.length} phase(s) · triage ${d.triage.enabled ? "on" : "off"}${d.triage.autoAccept ? " (auto-accept)" : ""} · ${d.rules.length} rule(s)`;
+        const table = el(
+          "table",
+          {},
+          el(
+            "thead",
+            {},
+            el(
+              "tr",
+              {},
+              ...["Phase", "Kind", "Roles", "Gate", "Autonomy"].map((h) =>
+                el("th", {}, h),
+              ),
+            ),
+          ),
+          el(
+            "tbody",
+            {},
+            ...d.phases.map((p) =>
+              el(
+                "tr",
+                {},
+                el("td", {}, `${p.key}: ${p.label}`),
+                el("td", {}, p.kind),
+                el("td", {}, (p.roles || []).join(", ") || "-"),
+                el("td", {}, p.gate ? "yes" : "-"),
+                el(
+                  "td",
+                  {},
+                  p.auto === false ? "waits for a person" : "automatic",
+                ),
+              ),
+            ),
+          ),
+        );
+        const triggerBox = el("div", { style: "margin-top: 8px" });
+        if (!d.triggers.length) {
+          triggerBox.textContent =
+            "No triggers configured (set TRIGGERS_FILE to schedule maintenance work).";
+        } else {
+          triggerBox.append(
+            el(
+              "div",
+              {},
+              ...d.triggers.map((t) =>
+                el(
+                  "div",
+                  {},
+                  `${t.name}: ${t.enabled ? "on" : "off"} ${t.cron || `${t.intervalSeconds}s`} cap ${t.maxPerDay}/day${t.state ? `, last ${t.state.lastResult} (${t.state.count})` : ", never run"}`,
+                ),
+              ),
+            ),
+          );
+          const bar = el("div", { class: "bar" });
+          for (const t of d.triggers)
+            bar.append(
+              el(
+                "button",
+                {
+                  class: "act sm",
+                  type: "button",
+                  onclick: (e) =>
+                    act(e.target, async () => {
+                      await api(`/api/triggers/${encodeURIComponent(t.name)}/run`, {});
+                      flash(`trigger ${t.name} started`);
+                      await loadLifecycle();
+                    }),
+                },
+                `Run ${t.name}`,
+              ),
+            );
+          triggerBox.append(bar);
+        }
+        $("lifecycle-body").replaceChildren(table, triggerBox);
+
+      }
+      let kbDocs = [];
+      function drawKnowledge() {
+        const list = $("kb-list");
+        $("kb-note").textContent = `${kbDocs.length} document(s)`;
+        if (kbDocs.length === 0) {
+          list.textContent =
+            "No documents yet. Import Markdown or plain text, or set KNOWLEDGE_DIR to sync a docs folder.";
+          return;
+        }
+        list.replaceChildren(
+          ...kbDocs.map((doc) =>
+            el(
+              "div",
+              { class: "where" },
+              el("strong", {}, doc.id),
+              " ",
+              doc.title,
+              " ",
+              el("span", { class: "muted" }, `(${doc.source})`),
+              " ",
+              el(
+                "button",
+                {
+                  class: "act sm",
+                  onclick: (event) =>
+                    act(event.currentTarget, async () => {
+                      const r = await api("/api/knowledge", {
+                        action: "remove",
+                        id: doc.id,
+                      });
+                      kbDocs = r.documents || [];
+                      drawKnowledge();
+                      flash(`Removed ${doc.id}`);
+                    }),
+                },
+                "Remove",
+              ),
+            ),
+          ),
+        );
+      }
+      async function loadKnowledge() {
+        try {
+          const data = await api("/api/knowledge");
+          kbDocs = data.documents || [];
+          drawKnowledge();
+        } catch (e) {
+          $("kb-note").textContent = e.message;
+        }
+      }
+      $("kb-file").addEventListener("change", async (event) => {
+        const file = event.target.files && event.target.files[0];
+        if (!file) return;
+        $("kb-content").value = await file.text();
+        if (!$("kb-id").value) $("kb-id").value = file.name.replace(/\.[^.]+$/, "");
+      });
+      $("kb-import").addEventListener("click", (event) =>
+        act(event.currentTarget, async () => {
+          const id = $("kb-id").value.trim();
+          const content = $("kb-content").value.trim();
+          if (!content) throw new Error("paste content or choose a file");
+          const action = kbDocs.some((d) => d.id === id) ? "update" : "add";
+          const r = await api("/api/knowledge", {
+            action,
+            id: id || undefined,
+            title: $("kb-title").value.trim() || undefined,
+            content,
+          });
+          kbDocs = r.documents || [];
+          drawKnowledge();
+          $("kb-content").value = "";
+          $("kb-id").value = "";
+          $("kb-title").value = "";
+          $("kb-file").value = "";
+          flash(`Imported ${r.document.id}`);
+        }),
+      );
       function drawSettings() {
         const d = lanesData;
         const coder = fam(laneOf(d, "code")[0]);
@@ -3684,6 +3983,23 @@
                     { class: "muted" },
                     `${i.project} · ${i.culprit}${i.unhandled ? " · unhandled" : ""}${i.substatus ? ` · ${i.substatus}` : ""}`,
                   ),
+                  i.incident
+                    ? el(
+                        "div",
+                        { class: i.incident.status === "confirmed" ? "error" : "muted" },
+                        `${i.incident.summary} · ${i.incident.status}${i.incident.decidedBy ? ` by ${i.incident.decidedBy}` : ""}`,
+                        i.incident.status === "suggested"
+                          ? el(
+                              "span",
+                              {},
+                              " ",
+                              el("button", { class: "act sm", onclick: (e) => act(e.target, () => api(`/api/sentry/${i.id}/incident`, { action: "confirm" })) }, "Confirm cause"),
+                              " ",
+                              el("button", { class: "act sm", onclick: (e) => act(e.target, () => api(`/api/sentry/${i.id}/incident`, { action: "dismiss" })) }, "Dismiss cause"),
+                            )
+                          : null,
+                      )
+                    : null,
                 ),
                 el("td", { class: "num" }, i.events),
                 el("td", { class: "num" }, i.users),
@@ -3722,6 +4038,7 @@
 
       // ---- Sprint ----
       let sprint = null;
+      let github = null;
       async function loadSprint(refresh) {
         try {
           sprint = await api(`/api/sprint${refresh ? "?refresh=1" : ""}`);
@@ -3729,6 +4046,102 @@
           sprint = { error: e.message };
         }
         drawSprint();
+        void loadGithubIssues();
+      }
+      async function loadGithubIssues() {
+        try {
+          github = await api("/api/github/issues?mine=1");
+        } catch (e) {
+          github = { configured: false, repo: "", issues: [], error: e.message };
+        }
+        drawGithubIssues();
+      }
+      function drawGithubIssues() {
+        if (!github) return;
+        if (!github.configured) {
+          $("github-note").textContent =
+            "Set GITHUB_ISSUES_REPO (or GH_REPO / a GitHub origin) to list open issues assigned to you.";
+          $("github-note").className = "muted";
+          $("github-rows").replaceChildren(empty(5, "No GitHub issues source."));
+          return;
+        }
+        $("github-note").textContent =
+          `${github.issues.length} open issue(s) in ${github.repo} assigned to you.` +
+          (github.error ? ` (${github.error})` : "");
+        $("github-note").className = "muted";
+        $("github-rows").replaceChildren(
+          ...github.issues.map((issue) => {
+            const f = issue.factory;
+            const live =
+              f &&
+              (f.state === "running" ||
+                f.state === "queued" ||
+                f.state === "waiting_approval");
+            return el(
+              "tr",
+              { class: "click", onclick: () => f && openTicket(f.id) },
+              el(
+                "td",
+                {},
+                el("strong", {}, issue.id),
+                " ",
+                el("span", {}, issue.title),
+              ),
+              el("td", { class: "muted" }, issue.assignee || "-"),
+              el(
+                "td",
+                {},
+                ...(issue.labels || []).map((label) =>
+                  el("span", { class: "chip sm" }, label),
+                ),
+              ),
+              el(
+                "td",
+                {},
+                f ? chip(f) : el("span", { class: "muted" }, "not started"),
+              ),
+              el(
+                "td",
+                {},
+                live
+                  ? el(
+                      "button",
+                      {
+                        class: "act sm",
+                        type: "button",
+                        onclick: (event) => {
+                          event.stopPropagation();
+                          openTicket(f.id);
+                        },
+                      },
+                      "Open",
+                    )
+                  : el(
+                      "button",
+                      {
+                        class: "act primary sm",
+                        type: "button",
+                        onclick: (event) => {
+                          event.stopPropagation();
+                          act(event.currentTarget, async () => {
+                            await api(
+                              `/api/tickets/${encodeURIComponent(issue.id)}/start`,
+                              { gate: true, autoApprove, pickModels },
+                            );
+                            openTicket(issue.id);
+                          });
+                        },
+                      },
+                      "Plan spec",
+                    ),
+              ),
+            );
+          }),
+        );
+        if (!github.issues.length)
+          $("github-rows").replaceChildren(
+            empty(5, "No open GitHub issues assigned to you."),
+          );
       }
       function drawSprint() {
         if (!sprint) return;
@@ -3947,6 +4360,65 @@
             autoApprove,
             pickModels,
           });
+          openTicket(r.ticketId);
+        }),
+      );
+      const readPromptFile = (file) =>
+        new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const data = String(reader.result || "");
+            resolve({
+              name: file.name,
+              mime: file.type || "application/octet-stream",
+              contentBase64: data.slice(data.indexOf(",") + 1),
+            });
+          };
+          reader.onerror = () => reject(new Error(`cannot read ${file.name}`));
+          reader.readAsDataURL(file);
+        });
+      async function updatePromptImageNote() {
+        const files = $("prompt-files").files;
+        if (!files || files.length === 0) {
+          $("prompt-image-note").textContent = "";
+          return;
+        }
+        try {
+          const d = await getLanes(false);
+          const accepts = (role) => {
+            const id = laneOf(d, role)[0] || "";
+            return Boolean(d.catalog.find((m) => m.id === id)?.images);
+          };
+          $("prompt-image-note").textContent =
+            `Spec writer model ${accepts("spec") ? "accepts" : "does not accept"} images; ` +
+            `coder model ${accepts("code") ? "accepts" : "does not accept"} images. ` +
+            "Attachments are always saved in RUN_DIR/attachments/.";
+        } catch {
+          $("prompt-image-note").textContent = "";
+        }
+      }
+      $("prompt-files").addEventListener(
+        "change",
+        () => void updatePromptImageNote(),
+      );
+      $("prompt-send").addEventListener("click", (e) =>
+        act(e.currentTarget, async () => {
+          const text = $("prompt-text").value.trim();
+          if (!text) throw new Error("describe the change");
+          const files = Array.from($("prompt-files").files || []);
+          const attachments = await Promise.all(files.map(readPromptFile));
+          const r = await api("/api/prompt", {
+            text,
+            title: $("prompt-title").value.trim() || undefined,
+            attachments,
+            createClickUp: $("prompt-clickup").checked,
+          });
+          $("prompt-text").value = "";
+          $("prompt-title").value = "";
+          $("prompt-files").value = "";
+          $("prompt-clickup").checked = false;
+          $("prompt-image-note").textContent = "";
+          flash(`Prompt ticket ${r.ticketId} started`);
           openTicket(r.ticketId);
         }),
       );
@@ -4509,7 +4981,7 @@
             q.reviewRounds === null ? "–" : q.reviewRounds.toFixed(1);
           $("q-repairs").textContent = String(q.repairs);
           $("q-repairs-sub").textContent =
-            `${q.verifyFailures} failed checks · ${q.humanComments} human comments · ${q.humanRework} reworked`;
+            `${q.verifyFailures} failed checks · ${q.humanComments} human comments · ${q.humanRework} reworked · ${q.incidents ?? 0} confirmed incidents`;
           $("quality-rows").replaceChildren(
             ...q.rows.map((r) =>
               el(
@@ -4541,6 +5013,55 @@
           $("quality-note").className = "error";
         }
       }
+
+      // ---- Decisions: the global ledger, searchable and newest first ----
+      let decisionRecords = [];
+      async function loadDecisions() {
+        const q = new URLSearchParams();
+        for (const [id, param] of [["dec-ticket", "ticket"], ["dec-actor", "actor"], ["dec-kind", "kind"], ["dec-q", "q"]]) {
+          const value = $(id).value.trim();
+          if (value !== "") q.set(param, value);
+        }
+        q.set("limit", "100");
+        try {
+          const data = await api(`/api/decisions?${q}`);
+          decisionRecords = data.records || [];
+          $("decisions-note").textContent = `${decisionRecords.length} of ${data.total} decision(s)`;
+          $("decisions-note").className = "muted";
+          $("decisions-rows").replaceChildren(
+            ...decisionRecords.map((d) =>
+              el(
+                "tr",
+                { class: "click", onclick: () => { const pre = $("decision-detail"); pre.hidden = false; pre.textContent = JSON.stringify(d, null, 2); } },
+                el("td", {}, new Date(d.at).toLocaleString()),
+                el("td", {}, d.actor),
+                el("td", {}, el("span", { class: "chip sm" }, d.kind)),
+                el("td", {}, d.ticket || "-"),
+                el("td", {}, d.decision),
+                el("td", {}, d.summary),
+              ),
+            ),
+          );
+          if (decisionRecords.length === 0) $("decisions-rows").replaceChildren(empty(6, "No decisions match these filters."));
+        } catch (e) {
+          $("decisions-note").textContent = e.message;
+          $("decisions-note").className = "error";
+        }
+      }
+      $("dec-search").addEventListener("click", () => loadDecisions());
+      $("dec-q").addEventListener("keydown", (e) => { if (e.key === "Enter") loadDecisions(); });
+      $("dec-jsonl").addEventListener("click", async () => {
+        const q = new URLSearchParams({ format: "jsonl", limit: "500" });
+        for (const [id, param] of [["dec-ticket", "ticket"], ["dec-actor", "actor"], ["dec-kind", "kind"], ["dec-q", "q"]]) {
+          const value = $(id).value.trim();
+          if (value !== "") q.set(param, value);
+        }
+        const r = await fetch(`/api/decisions?${q}`);
+        const text = await r.text();
+        const blob = new Blob([text], { type: "application/x-ndjson" });
+        const a = el("a", { href: URL.createObjectURL(blob), download: "decisions.jsonl" });
+        document.body.append(a); a.click(); a.remove();
+      });
 
       // ---- Performance: CPU, memory, agents, tokens and first-token time, from /api/performance ----
       let perf = null,
@@ -6016,6 +6537,68 @@
             ),
           );
         if (t.blocked) box.push(el("div", { class: "error" }, t.blocked));
+        if (data.incident)
+          box.push(
+            el(
+              "div",
+              { class: data.incident.status === "confirmed" ? "error" : "notice" },
+              `Incident link (${data.incident.confidence}, ${data.incident.status}): ${data.incident.summary}`,
+            ),
+          );
+        if (data.budget) {
+          const b = data.budget;
+          const input = el("input", { type: "number", min: "0", step: "0.5", value: String(b.limit || ""), "aria-label": "Ticket budget in USD", style: "width: 90px" });
+          box.push(
+            el(
+              "div",
+              { class: "bar" },
+              el(
+                "span",
+                { class: "muted" },
+                `Spend ${money(b.spent)} · ${b.tokens} tokens` +
+                  (b.limit > 0 ? ` of budget ${money(b.limit)} (${money(b.remaining || 0)} left)` : " · no ticket budget") +
+                  (b.estimate ? ` · estimated ${money(b.estimate.costMin)} to ${money(b.estimate.costMax)}` : ""),
+              ),
+              el("span", { class: "grow" }),
+              input,
+              el(
+                "button",
+                {
+                  class: "act sm",
+                  onclick: (e) =>
+                    act(e.target, async () => {
+                      await api(`/api/tickets/${t.id}/budget`, { usd: Number(input.value) || 0 });
+                      flash(`budget for ${t.cid} saved`);
+                    }),
+                },
+                "Set budget",
+              ),
+            ),
+          );
+        }
+        if (t.baseMoved)
+          box.push(
+            el(
+              "div",
+              { class: t.baseMoved.stale ? "error" : "notice" },
+              `Base moved to ${t.baseMoved.sha.slice(0, 7)}: ${t.baseMoved.reason}`,
+            ),
+          );
+        const myClaims = (t.claims && t.claims.claims) || [];
+        if (myClaims.length > 0) {
+          const others = (data.claims || []).filter((c) => c.ticketId !== t.id);
+          box.push(
+            el(
+              "div",
+              { class: "muted" },
+              `Claims: ${myClaims.flatMap((c) => c.paths.map((p) => `${c.repo}:${p}`)).slice(0, 12).join(", ") || "(none)"}` +
+                (others.length > 0
+                  ? ` · other active claims: ${others.map((c) => `${c.cid} ${c.repo}:${c.paths.slice(0, 2).join(" ")}`).slice(0, 6).join("; ")}`
+                  : ""),
+            ),
+          );
+        }
+
         const buttons = el("div", { class: "bar" });
         const DONE = {
           pause: "paused",
@@ -6131,6 +6714,46 @@
           ),
         );
         box.push(buttons);
+        if (t.state === "waiting_triage") {
+          const report = data.files["triage.md"];
+          box.push(
+            el(
+              "div",
+              { class: "approve" },
+              el("h3", {}, "Triage"),
+              el(
+                "p",
+                { class: "muted" },
+                report
+                  ? report.split("\n").slice(0, 8).join(" ")
+                  : "The triage report is not in the run folder.",
+              ),
+              el(
+                "div",
+                { class: "bar", style: "margin-top: 8px" },
+                el(
+                  "button",
+                  {
+                    class: "act primary",
+                    onclick: (e) =>
+                      act(e.target, async () => {
+                        await api(`/api/tickets/${t.id}/accept-triage`, {
+                          by: "you",
+                        });
+                        flash(`triage accepted for ${t.cid}`);
+                      }),
+                  },
+                  "Accept and plan",
+                ),
+                el(
+                  "button",
+                  { class: "act", onclick: post("stop") },
+                  "Close",
+                ),
+              ),
+            ),
+          );
+        }
         if (t.state === "waiting_approval") {
           const docs = ["spec.md", "plan.md"].filter((n) => data.files[n]);
           // The note survives redraws (the panel is rebuilt when the ticket changes, also while you read).

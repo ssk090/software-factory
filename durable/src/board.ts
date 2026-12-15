@@ -18,8 +18,8 @@ export const BOARD_COLUMNS: readonly { id: BoardColumnId; title: string; descrip
 const COLUMN_PHASES: Record<Exclude<BoardColumnId, "done" | "canceled">, readonly string[]> = {
 	intake: ["start", "admit", "queued"],
 	triage: ["triage", "waiting_triage"],
-	planning: ["fetch", "models", "worktree", "spec", "plan", "post-spec", "gate"],
-	building: ["setup", "verify-base", "test", "code", "verify-code", "docs", "runtime", "sync-base", "pr-summary", "pr"],
+	planning: ["fetch", "models", "worktree", "triage", "spec", "plan", "post-spec", "gate", "claims"],
+	building: ["setup", "verify-base", "test", "subtasks", "code", "verify-code", "docs", "runtime", "sync-base", "pr-summary", "pr"],
 	review: ["review", "fix", "push-fix", "pr-summary-2", "judge", "report"],
 };
 
@@ -107,7 +107,9 @@ export type BoardPayload = {
 };
 
 export function cardType(ticket: Pick<Ticket, "type" | "title" | "source">): "Bug" | "Feature" | "Chore" {
-	if (ticket.type === "Bug" || ticket.type === "Feature" || ticket.type === "Chore") return ticket.type;
+	if (ticket.type === "bug") return "Bug";
+	if (ticket.type === "feature") return "Feature";
+	if (ticket.type === "chore") return "Chore";
 	if (ticket.source?.kind === "sentry" || /\b(?:fix|bug|crash|error|broken)\b/i.test(ticket.title)) return "Bug";
 	if (/\b(?:chore|refactor|rename|docs?|cleanup|deps|upgrade)\b/i.test(ticket.title)) return "Chore";
 	return "Feature";

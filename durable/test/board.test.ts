@@ -62,7 +62,7 @@ describe("work board", () => {
 		assert.equal(columnForTicket(ticket({ state: "in_review", phase: "report", human: { at: 1, state: "MERGED", comments: [] } })), "done");
 		assert.equal(columnForTicket(ticket({ state: "in_review", phase: "report", human: { at: 1, state: "CLOSED", comments: [] } })), "done");
 		assert.equal(columnForTicket(ticket({ state: "stopped", phase: "code" })), "canceled");
-		const board = buildBoard({ tickets: [ticket({ id: "T-2", cid: "T-2", state: "queued", phase: "start" }), ticket({ id: "T-3", cid: "T-3", state: "in_review", phase: "report", human: { at: 1, state: "MERGED", comments: [] } })], prs: [], phases: PHASES, now: 5000 });
+		const board = buildBoard({ tickets: [ticket({ id: "T-2", cid: "T-2", state: "queued", phase: "start" }), ticket({ id: "T-3", cid: "T-3", state: "in_review", phase: "report", human: { at: 1, state: "MERGED", comments: [] } })], prs: [], phases: PHASES.filter((p) => p.phase !== "triage"), now: 5000 });
 		assert.equal(board.columns.some((c) => c.id === "triage"), false, "Triage hides when there is no triage phase");
 		assert.equal(board.columns.find((c) => c.id === "intake")?.cards[0]?.action, "plan");
 		assert.equal(board.columns.find((c) => c.id === "done")?.cards[0]?.statusLabel, "Merged");

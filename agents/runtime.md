@@ -35,7 +35,7 @@ Playwright is installed in the image. Write a CommonJS script in RUN_DIR (`check
 - Launch it as root: `chromium.launch({ headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] })`.
 - Keep it small. For each check: open the page, act, assert, then close.
 - Collect `console` errors, `pageerror` errors and failed requests.
-- Save a screenshot to RUN_DIR only when it helps. Never return an image.
+- Save named screenshots under RUN_DIR/screenshots/<name>.png (for example home.png, error-state.png) for every UI criterion that a screenshot can prove. List each file and the criterion it proves in runtime.md under `## Screenshots`. Never return an image.
 
 Stop the dev server before you finish, and free the port.
 
@@ -50,7 +50,8 @@ Write RUN_DIR/runtime.md, under 300 words.
 
 - One line for what you did, then one line per check: the criterion, the steps, and what you observed. Concrete, not "it seems to work".
 - Every console error and failed request you saw, one line each, deduplicated.
-- The last line is exactly `VERDICT: PASS` or `VERDICT: FAIL`. Use PASS when every check you ran passed. Use FAIL when one failed.
+- List each screenshot file under `## Screenshots` with the criterion it proves. The factory uploads those files to the PR's assets branch, never the PR branch, and redacts secrets from captions. Run-folder files and secrets stay out of the branch.
+- The last line is exactly `VERDICT: PASS` or `VERDICT: FAIL`. Use PASS when every check you ran passed. Use FAIL when one failed. A missing screenshot is not a pass: say "not run" when a check did not run.
 
 When you ran no check, write `runtime: not run (<reason>)` and no verdict.
 
