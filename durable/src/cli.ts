@@ -11,7 +11,11 @@ import { type Config, loadConfig } from "./config.ts";
 import type { Ticket } from "./docs.ts";
 import { git, run, useOriginUrl } from "./git.ts";
 import { GitHubCli } from "./github.ts";
+import { context7Doctor } from "./context7.ts";
+import { egressDoctor } from "./egress.ts";
 import { Factory, type HostDeps, type Scoreboard } from "./host.ts";
+import { knowledgeCommand, knowledgeDoctor, listDocuments } from "./knowledge.ts";
+import { mcpDoctor } from "./mcp.ts";
 import { requestJson } from "./http.ts";
 import { writeIndexCatalog } from "./index/catalog.ts";
 import { indexCommand } from "./index/cli.ts";
@@ -46,7 +50,9 @@ const USAGE = `usage: ff <command>
   sentry [sync]              production issues, by Fix first (sync: ask Sentry now)
   fix <sentry issue id>      make a ticket from a Sentry issue and plan its spec
   sprint                     your tasks in the current ClickUp sprint
+  issues [--all]             open GitHub issues assigned to you (--all: every matching open issue)
   index <command>            the codebase index: build, update, status, repos, search, map, bench, clean (--all / --repo NAME for the catalog)
+  docs <command>             knowledge base: list, search <query>, add <file>, update <id> <file>, remove <id>, sync [dir]
   gc [days]                  remove worktrees of merged or closed PRs, or idle ones
   doctor                     check everything a run needs
   health                     exit 0 when the factory serves (container healthcheck)
@@ -281,6 +287,8 @@ async function doctor(config: Config) {
 		(await run("docker", ["info"])).code === 0 ? ok("docker") : no("Docker is not running (or set SANDBOX=none)");
 		(await run("docker", ["image", "inspect", config.sandboxImage])).code === 0 ? ok(`sandbox image ${config.sandboxImage}`) : no(`no image ${config.sandboxImage}: docker build -t ${config.sandboxImage} .`);
 	} else warn("SANDBOX=none: agents' commands run unconfined on this machine");
+	const egress = egressDoctor(config);
+	egress.ok ? ok(egress.text) : warn(egress.text);
 	const lanes = await loadLanes(process.env.LANES_FILE || join(config.here, "durable", "lanes.json"));
 	const models = builtinModels();
 	let coder: string | null = null;
@@ -313,6 +321,15 @@ async function doctor(config: Config) {
 		const graph = await run(config.graphCommand, ["-v"]);
 		graph.code === 0 ? ok(`code-review-graph ${config.graphCommand}`) : warn(`GRAPH_CONTEXT=1 but ${config.graphCommand} did not answer (the hybrid index still works)`);
 	} else warn("GRAPH_CONTEXT=0: the spec gets hybrid-index context only, no code-review-graph MCP leads");
+	const gh = config.githubIssues;
+	if (gh.repo !== "") ok(`GitHub issues: ${gh.repo}${gh.label ? ` label=${gh.label}` : ""}${gh.assignee ? ` assignee=${gh.assignee}` : ""} (comments ${gh.writeComments ? "on" : "off"}, close on merge ${gh.closeOnMerge ? "on" : "off"})`);
+	else warn("GitHub issues off (set GITHUB_ISSUES_REPO or a GitHub origin for the issues source)");
+	const kb = knowledgeDoctor(config, (await listDocuments(config.indexDir)).length);
+	kb.ok ? ok(kb.text) : warn(kb.text);
+	for (const line of mcpDoctor(config)) line.ok ? ok(line.text) : warn(line.text);
+	const docs = context7Doctor(config);
+	docs.ok ? ok(docs.text) : warn(docs.text);
+
 	const file = process.env.FACTORY_CONFIG || join(config.here, "config.env");
 	const mode = await stat(file).then((s) => s.mode & 0o077, () => 0);
 	if (mode !== 0) warn(`${file} holds secrets but others can read it (chmod 600)`);
@@ -438,6 +455,13 @@ async function main() {
 			const r = await call<{ ticketId: string }>(config, `/api/sentry/${encodeURIComponent(id)}/fix`, {});
 			return console.log(`ticket ${r.ticketId} created, its spec is being planned`);
 		}
+		case "issues": {
+			const mine = !args.includes("--all");
+			const data = await call<{ configured: boolean; repo: string; issues: { id: string; title: string; assignee: string | null; labels: string[]; url: string; factory: Ticket | null }[] }>(config, `/api/github/issues?mine=${mine ? "1" : "0"}`);
+			if (!data.configured) fail("GitHub issues are not configured: set GITHUB_ISSUES_REPO (or GH_REPO / a GitHub origin)");
+			for (const issue of data.issues) console.log(`  ${issue.id.padEnd(8)} ${(issue.factory?.state ?? "-").padEnd(12)} ${issue.assignee ?? "-"}  ${issue.title}  ${issue.url}`);
+			return;
+		}
 		case "sprint": {
 			const s = await call<{ sprint?: { name: string }; tasks?: { cid: string; title: string; status: string; factory: Ticket | null }[]; error?: string }>(config, "/api/sprint?refresh=1");
 			if (s.error) fail(s.error);
@@ -447,6 +471,12 @@ async function main() {
 		}
 		case "index":
 			return indexCommand(config, args);
+		case "docs":
+			try {
+				return await knowledgeCommand(config, args);
+			} catch (error) {
+				fail(error instanceof Error ? error.message : String(error));
+			}
 		case "gc": {
 			if ((await server(config)) !== null) {
 				const r = await call<{ removed: string[] }>(config, "/api/gc", {});

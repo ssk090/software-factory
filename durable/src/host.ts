@@ -22,16 +22,22 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { backendCache, backendsDir, backendTree, removeBackendTree } from "./backends.ts";
 import type { Config } from "./config.ts";
-import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, TicketDoc, TicketIndex } from "./docs.ts";
+import { createContext7Extension } from "./context7.ts";
+import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, type TicketAttachment, TicketDoc, TicketIndex } from "./docs.ts";
+import { egressEnv, removeEgress } from "./egress.ts";
+
 import { containerName, dockerEnv, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
 import { cellEnv, git, gitIdentity, removeWorktree, useOriginUrl } from "./git.ts";
 import type { GitHost } from "./github.ts";
 import { chain, type Lanes, modelName, parseModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
 import { evaluateRules, type EventKind, type RuleContext } from "./lifecycle.ts";
+import { syncKnowledgeDir } from "./knowledge.ts";
+
 import { learn } from "./lessons.ts";
 import { createPipeline, duration, type PipelineInput, sumUsage } from "./pipeline.ts";
 import { FactoryAgent } from "./roles.ts";
 import { createSentrySync, mergeSync, type SentryApi, ticketFor } from "./sentry.ts";
+import { GitHubIssuesCli, SourcesTracker, githubNumber, isGithubId, localIdOf, writeLocalPrompt, type GitHubIssuesApi, type LocalPrompt } from "./sources.ts";
 import { Throttle, type ThrottleStatus } from "./throttle.ts";
 import { TicketGone, type Tracker } from "./tracker.ts";
 import { dayKey, TriggersDoc, triggerDue, triggerPromptHash, type Trigger, type TriggerRunState } from "./triggers.ts";
@@ -55,6 +61,8 @@ export type HostDeps = {
 	/** Where Settings saves the lanes (LANES_FILE). None: the change lasts until a restart. */
 	readonly lanesFile?: string;
 	readonly tracker: Tracker;
+	/** GitHub issues API for the intake source and write-back; tests pass a fake. */
+	readonly githubIssues?: GitHubIssuesApi | null;
 	readonly gitHost: GitHost;
 	readonly sentry: SentryApi | null;
 	readonly envFor?: EnvFactory;
@@ -109,6 +117,7 @@ export class Factory {
 	private budgetTimer: ReturnType<typeof setInterval> | null = null;
 	private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 	private feedbackTimer: ReturnType<typeof setInterval> | null = null;
+	private knowledgeTimer: ReturnType<typeof setInterval> | null = null;
 	/** When the last human-feedback sweep ran (POLL_INTERVAL between sweeps). */
 	private feedbackAt = 0;	/** Provider session id -> ticket id, for the throttle (filled as steps are looked up). */
 	private readonly sessions = new Map<string, string>();
@@ -134,6 +143,7 @@ export class Factory {
 		useOriginUrl(config.originUrl);
 		const envFor = deps.envFor ?? (config.sandbox === "docker" ? dockerEnv : nodeEnvWith(config.indexDir));
 		const identity = await gitIdentity(config.repo);
+		const tracker = deps.tracker instanceof SourcesTracker ? deps.tracker : new SourcesTracker(config, deps.tracker, deps.githubIssues ?? new GitHubIssuesCli());
 		// Every model request goes through the throttle: rate limits, the daily budget, paused tickets.
 		let factory: Factory | undefined;
 		const throttle = await Throttle.open(config.limits, {
@@ -142,16 +152,17 @@ export class Factory {
 		});
 		const models = throttle.wrap(deps.models);
 		const { Pipeline, extension, wake } = createPipeline({
-			config, tracker: deps.tracker, gitHost: deps.gitHost, lanes: deps.lanes, models, envFor, identity, log,
+			config, tracker, gitHost: deps.gitHost, lanes: deps.lanes, models, envFor, identity, log,
 			gatePollMs: deps.gatePollMs, admitPollMs: deps.admitPollMs,
 		});
 		const registry = createRegistry();
 		registry.install(CodingTools);
 		registry.install(FactoryAgent);
+		registry.install(createContext7Extension(config, log));
 		registry.install(extension);
 		const SentrySync = deps.sentry === null ? null : createSentrySync({ config, api: deps.sentry, log });
 		if (SentrySync !== null) registry.install(defineExtension({ name: "factory-sentry", tasks: [SentrySync] }));
-		const Pickup = createPickup(config, deps.tracker, log);
+		const Pickup = createPickup(config, tracker, log);
 		registry.install(defineExtension({ name: "factory-pickup", tasks: [Pickup] }));
 		const TriggerSync = config.triggers.triggers.some((t) => t.enabled) ? createTriggerSync(config, log, () => (factory as Factory).triggerTick()) : null;
 		if (TriggerSync !== null) registry.install(defineExtension({ name: "factory-triggers", tasks: [TriggerSync] }));
@@ -170,14 +181,14 @@ export class Factory {
 					const ticket = await read.snapshot(TicketDoc, step.ticketId, envContext);
 					const cid = ticket?.cid ?? step.ticketId;
 					const cell = cellEnv({ cid, slot: step.slot, hooksDir: join(step.run, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity });
-					return envFor({ worktree: step.worktree, run: step.run, cell, container: containerName(config, cid) });
+					return envFor({ worktree: step.worktree, run: step.run, cell, container: containerName(config, cid), env: egressEnv(config.egress, config.dataDir) });
 				},
 				onReport: (error) => log(`pi-durable: ${error instanceof Error ? error.message : String(error)}`),
 			},
 			context,
 		);
 		const root = await harness.root(context);
-		factory = new Factory(harness, root, deps, Pipeline, lock, throttle, wake);
+		factory = new Factory(harness, root, { ...deps, tracker }, Pipeline, lock, throttle, wake);
 		if (!deps.readOnly) {
 			// Commands a crashed factory left running would race the resumed agents: end them first.
 			for (const ticket of await factory.tickets()) {
@@ -196,6 +207,14 @@ export class Factory {
 			// Once a minute: if a served PR merged or closed, read what people said and learn from it.
 			watched.feedbackTimer = setInterval(() => void watched.checkHumanFeedback().catch((e) => log(`feedback: ${e instanceof Error ? e.message : e}`)), 60_000);
 			watched.feedbackTimer.unref();
+			if (config.knowledgeDir && config.knowledgeAuto) {
+				const sync = () => syncKnowledgeDir(config, config.knowledgeDir, (line) => log(`knowledge: ${line}`))
+					.then((r) => log(`knowledge: synced ${r.slug}: ${r.files} file(s) (${r.added} added, ${r.updated} updated, ${r.removed} removed)`))
+					.catch((e) => log(`knowledge sync: ${e instanceof Error ? e.message : e}`));
+				void sync();
+				watched.knowledgeTimer = setInterval(() => void sync(), config.knowledgeSyncSeconds * 1000);
+				watched.knowledgeTimer.unref();
+			}
 		}
 		return factory;
 	}
@@ -247,7 +266,8 @@ export class Factory {
 		const ticketId = await this.deps.tracker.resolve(ref);
 		// A ticket the factory has not run yet must exist in the tracker: no row for a typo.
 		const known = await this.ticket(ticketId);
-		if (!known || known.created === 0) await this.deps.tracker.info(ticketId);
+		let info: Awaited<ReturnType<Tracker["info"]>> | null = null;
+		if (!known || known.created === 0) info = await this.deps.tracker.info(ticketId);
 		const input: PipelineInput = {
 			ticketId,
 			gate: options.gate ?? this.deps.config.specGate,
@@ -265,6 +285,12 @@ export class Factory {
 			const taskId = await tx.createTask(Pipeline, run, { ownership: { kind: "conversation" }, background: true });
 			const autoApprove = options.autoApprove ?? false;
 			Object.assign(ticket, { taskId, state: "queued", phase: "queued", blocked: null, paused: null, gone: false, mode: input.build ? "build" : "full", autoApprove, pickModels: options.pickModels ?? false, modelsChosen: false, triageAutoAccept: options.yes === true || this.deps.config.triageAutoAccept });
+			Object.assign(ticket, { taskId, state: "queued", phase: "queued", blocked: null, paused: null, gone: false, mode: input.build ? "build" : "full", autoApprove, pickModels: options.pickModels ?? false, modelsChosen: false });
+			if (isGithubId(ticketId) && ticket.source?.kind !== "github") {
+				const repo = this.deps.config.githubIssues.repo;
+				ticket.source = { kind: "github", repo, number: githubNumber(ticketId), url: info?.url ?? `https://github.com/${repo}/issues/${githubNumber(ticketId)}` };
+			}
+
 			const gated = input.gate ? (autoApprove ? "spec, approved automatically" : "spec, then your approval") : "the whole pipeline";
 			const how = [input.build ? "build of the approved spec" : gated, run.fresh ? "fresh" : ""].filter(Boolean).join(", ");
 			addEvent(ticket, { kind: "run", phase: "start", text: `Run started: ${how}` });
@@ -422,6 +448,80 @@ export class Factory {
 		};
 	}
 
+	/**
+	 * A prompt ticket from the dashboard: text, optional title and attachments. The ticket runs
+	 * factory-local (LOCAL-<n>); with createClickUp on, a ClickUp ticket is created as a mirror.
+	 */
+	async startPrompt(
+		input: {
+			text: string;
+			title?: string;
+			attachments?: readonly { name: string; mime?: string; contentBase64?: string; content?: string }[];
+			createClickUp?: boolean;
+			requester?: string;
+		},
+		options: StartOptions = {},
+	): Promise<{ ticketId: string; taskId: number; started: boolean }> {
+		const { config } = this.deps;
+		const text = input.text.trim();
+		if (text === "") throw new Error("prompt text is required");
+		if (text.length > 20_000) throw new Error("prompt text is too long (20,000 characters max)");
+		const ids = (await this.tickets()).map((t) => Number(/^LOCAL-(\d+)$/.exec(t.id)?.[1] ?? 0));
+		const id = localIdOf(Math.max(0, ...ids) + 1);
+		const run = join(config.runsDir, id);
+		await mkdir(join(run, "attachments"), { recursive: true });
+		const title = (input.title ?? "").trim() || text.split("\n")[0]!.trim().slice(0, 80) || "Prompt ticket";
+		const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|bmp|svg)$/i;
+		const TEXT_EXT = /\.(?:txt|md|markdown|json|csv|log|ya?ml|xml|html?)$/i;
+		const attachments: TicketAttachment[] = [];
+		const seen = new Set<string>();
+		let total = 0;
+		for (const [index, raw] of (input.attachments ?? []).entries()) {
+			let name = (raw.name ?? "").replace(/^.*[\\/]/, "").replace(/[^A-Za-z0-9._-]+/g, "_");
+			if (name === "" || name === "." || name === "..") name = `attachment-${index + 1}`;
+			const base = name;
+			for (let n = 2; seen.has(name); n++) name = `${base}-${n}`;
+			seen.add(name);
+			const data = typeof raw.contentBase64 === "string" ? Buffer.from(raw.contentBase64, "base64") : Buffer.from(raw.content ?? "", "utf8");
+			total += data.byteLength;
+			if (data.byteLength > 8 * 1024 * 1024 || total > 8 * 1024 * 1024) throw new Error("attachments are too large (8 MiB total max)");
+			const mime = (raw.mime ?? "").trim();
+			const kind: TicketAttachment["kind"] = mime.startsWith("image/") || IMAGE_EXT.test(name) ? "image" : mime.startsWith("text/") || TEXT_EXT.test(name) ? "text" : "file";
+			await writeFile(join(run, "attachments", name), data);
+			attachments.push({ name, path: `attachments/${name}`, kind, ...(mime !== "" ? { mime } : {}), size: data.byteLength });
+		}
+		const requester = (input.requester ?? "").trim() || config.clickup.userId || "";
+		const prompt: LocalPrompt = { id, title, text, requester, attachments, created: Date.now(), status: "to do" };
+		let mirror: { id: string; url: string } | null = null;
+		if (input.createClickUp === true) {
+			const markdown = [`# ${title}`, "", text, "", ...attachments.map((a) => `- Attachment: ${a.name} (${a.kind}, ${a.size} bytes)`), ""].join("\n");
+			const list = config.clickup.sentryListId || config.clickup.listId;
+			mirror = await this.deps.tracker.create(list, title, markdown, ["prompt"]);
+			Object.assign(prompt, { clickupId: mirror.id, clickupUrl: mirror.url });
+		}
+		await writeLocalPrompt(config, prompt);
+		await this.root.commit(async (tx) => {
+			const ticket = (await tx.doc(TicketDoc, id, id)) as Ticket;
+			Object.assign(ticket, {
+				id, cid: id, title, url: `local://${id}`, mode: "full", state: "queued", phase: "queued",
+				source: { kind: "prompt", ...(requester ? { requester } : {}), ...(mirror ? { clickupId: mirror.id, clickupUrl: mirror.url } : {}) },
+				attachments, requester, created: Date.now(), updated: Date.now(),
+			});
+			if (mirror) addEvent(ticket, { kind: "tracker", text: `Also created ClickUp ticket: ${mirror.url}` });
+			const index = await tx.doc(TicketIndex);
+			if (!index.ids.includes(id)) index.ids.unshift(id);
+		}, context);
+		return this.start(id, options);
+	}
+
+	/** Open GitHub issues for intake, each with the factory ticket that already runs it (or null). */
+	async githubIssues(mine = false): Promise<(Awaited<ReturnType<NonNullable<Tracker["githubIssues"]>>>[number] & { factory: Ticket | null })[]> {
+		const list = (await this.deps.tracker.githubIssues?.(mine)) ?? [];
+		const out = [];
+		for (const issue of list) out.push({ ...issue, factory: (await this.ticket(issue.id)) ?? null });
+		return out;
+	}
+
 	/** Approve the spec of a ticket waiting at the gate. A note goes to the coder (and to the ticket). */
 	async approve(ref: string, note = ""): Promise<Ticket> {
 		const ticketId = await this.deps.tracker.resolve(ref);
@@ -467,7 +567,7 @@ export class Factory {
 		const catalog = [];
 		for (const m of models.getModels()) {
 			if (!login.has(m.provider)) login.set(m.provider, (await models.getAuth(m.provider)) !== undefined);
-			catalog.push({ id: `${m.provider}/${m.id}`, name: m.name, login: login.get(m.provider)! });
+			catalog.push({ id: `${m.provider}/${m.id}`, name: m.name, login: login.get(m.provider)!, images: Array.isArray(m.input) && m.input.includes("image") });
 		}
 		return { lanes: lanes.lanes, aliases: lanes.aliases, roles: roles(lanes), catalog };
 	}
@@ -582,6 +682,7 @@ export class Factory {
 		if (worktree !== null) await this.removeTicketTrees(worktree);
 		const name = ticket ? containerName(config, ticket.cid) : null;
 		if (name !== null) await removeContainer(name);
+		if (ticket !== undefined) await removeEgress(config, ticket.cid);
 		await this.root.commit(async (tx) => {
 			const index = await tx.doc(TicketIndex);
 			index.ids = index.ids.filter((x) => x !== ticketId);
@@ -685,6 +786,11 @@ export class Factory {
 			if (feedback.state === "MERGED" || feedback.state === "CLOSED") {
 				const current = await this.ticket(ticket.id);
 				if (current !== undefined) await this.applyEventRules(feedback.state === "MERGED" ? "pr.merged" : "pr.closed", current, { labels: [], assignee: null });
+			}
+			if (feedback.state === "MERGED" && ticket.source?.kind === "github" && config.githubIssues.closeOnMerge && this.deps.tracker.closeIssue !== undefined) {
+				const failed = await this.deps.tracker.closeIssue(ticket.id).then(() => null, (e: unknown) => (e instanceof Error ? e.message : String(e)));
+				await this.edit(ticket.id, (t) => addEvent(t, failed === null ? { kind: "tracker", text: `Closed GitHub issue ${ticket.id} on merge` } : { kind: "tracker", level: "warn", text: `Could not close GitHub issue ${ticket.id}: ${failed}` }));
+
 			}
 		}
 	}
@@ -887,6 +993,7 @@ export class Factory {
 			if (pr === "MERGED" && (await git(this.deps.config.repo, "branch", "-q", "-D", ticket.branch)).code === 0) why += ", local branch deleted";
 			const name = containerName(this.deps.config, ticket.cid);
 			if (name !== null) await removeContainer(name);
+			await removeEgress(this.deps.config, ticket.cid);
 			done.push(`removed worktree ${ticket.cid} (${why})`);
 		}
 		await git(this.deps.config.repo, "worktree", "prune");
@@ -897,7 +1004,9 @@ export class Factory {
 	async close(): Promise<void> {
 		if (this.budgetTimer !== null) clearInterval(this.budgetTimer);
 		if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
-		if (this.feedbackTimer !== null) clearInterval(this.feedbackTimer);		await this.harness.close(context);
+		if (this.feedbackTimer !== null) clearInterval(this.feedbackTimer);
+		if (this.knowledgeTimer !== null) clearInterval(this.knowledgeTimer);
+		await this.harness.close(context);
 		await this.throttle.flush();
 		if (this.lock !== null) await rm(this.lock, { force: true });
 	}
