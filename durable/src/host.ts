@@ -37,7 +37,9 @@ import { learn } from "./lessons.ts";
 import { createPipeline, duration, type PipelineInput, sumUsage } from "./pipeline.ts";
 import { FactoryAgent } from "./roles.ts";
 import { createSentrySync, mergeSync, type SentryApi, ticketFor } from "./sentry.ts";
+import { gcWarm } from "./warm.ts";
 import { GitHubIssuesCli, SourcesTracker, githubNumber, isGithubId, localIdOf, writeLocalPrompt, type GitHubIssuesApi, type LocalPrompt } from "./sources.ts";
+
 import { Throttle, type ThrottleStatus } from "./throttle.ts";
 import { TicketGone, type Tracker } from "./tracker.ts";
 import { dayKey, TriggersDoc, triggerDue, triggerPromptHash, type Trigger, type TriggerRunState } from "./triggers.ts";
@@ -996,6 +998,7 @@ export class Factory {
 			await removeEgress(this.deps.config, ticket.cid);
 			done.push(`removed worktree ${ticket.cid} (${why})`);
 		}
+		done.push(...(await gcWarm(this.deps.config, days)));
 		await git(this.deps.config.repo, "worktree", "prune");
 		await git(this.deps.config.repo, "gc", "--auto", "--quiet");
 		return done;

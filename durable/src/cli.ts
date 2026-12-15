@@ -29,6 +29,7 @@ import { learnedVerify, lessons } from "./lessons.ts";
 import { SentryClient } from "./sentry.ts";
 import { type ThrottleStatus, usd } from "./throttle.ts";
 import { startServer } from "./server.ts";
+import { warmStatus } from "./warm.ts";
 import { ClickUp } from "./tracker.ts";
 
 const USAGE = `usage: ff <command>
@@ -288,6 +289,8 @@ async function doctor(config: Config) {
 			no(`Sentry: ${error instanceof Error ? error.message : error}`);
 		}
 	} else warn("Sentry not set up (SENTRY_AUTH_TOKEN, SENTRY_ORG): no production issues on the dashboard");
+	const warm = await warmStatus(config);
+	warm.ok ? ok(warm.text) : warn(warm.text);
 	if (config.sandbox === "docker") {
 		(await run("docker", ["info"])).code === 0 ? ok("docker") : no("Docker is not running (or set SANDBOX=none)");
 		(await run("docker", ["image", "inspect", config.sandboxImage])).code === 0 ? ok(`sandbox image ${config.sandboxImage}`) : no(`no image ${config.sandboxImage}: docker build -t ${config.sandboxImage} .`);

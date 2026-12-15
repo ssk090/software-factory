@@ -197,6 +197,40 @@ describe("pipeline in the docker sandbox", { skip: (!docker || process.env.SF_DO
 		}
 	});
 
+	it("prepares the warm base once in Docker and seeds a ticket worktree from it", async () => {
+		const w = await scratchRepo(homedir());
+		await writeFile(join(w.repo, ".gitignore"), "node_modules\n");
+		w.git(w.repo, "add", ".gitignore");
+		w.git(w.repo, "commit", "-qn", "ignore node_modules");
+		w.git(w.repo, "push", "-q", "origin", "main");
+		const config = testConfig(w.repo, w.data, {
+			SANDBOX: "docker", SANDBOX_IMAGE: process.env.SANDBOX_TEST_IMAGE || "software-factory", CACHE_VOLUME: "",
+			WARM_SETUP: "1", SETUP_CMD: "mkdir -p node_modules && echo warm > node_modules/dep.txt", VERIFY_CMD: "test -f node_modules/dep.txt",
+		});
+		const { models } = fauxAgents();
+		const factory = await Factory.open({ config, models, lanes, tracker: new FakeTracker(), gitHost: new FakeGitHost(), sentry: null, log: () => {}, admitPollMs: 50 });
+		try {
+			await factory.start("T-WARMD", { gate: false });
+			const id = (await factory.ticket("T-WARMD"))!.taskId as TaskId;
+			await factory.harness.waitForTask(id, BACKGROUND_CONTEXT);
+			const t = (await factory.ticket("T-WARMD"))!;
+			assert.equal(t.state, "in_review", t.blocked ?? "");
+			assert.ok(t.events.some((e) => e.kind === "setup" && /Warm base .* seeded this worktree: SETUP_CMD will be skipped/.test(e.text)));
+			assert.match(await readFile(join(t.worktree!, "node_modules", "dep.txt"), "utf8"), /warm/);
+			const state = JSON.parse(await readFile(join(config.stateDir, "warm.json"), "utf8")) as { entries: Record<string, unknown> };
+			assert.equal(Object.keys(state.entries).length, 1);
+		} finally {
+			await factory.close();
+			await removeContainer("factory-t-warmd");
+
+			await rm(w.root, { recursive: true, force: true }).catch((error: NodeJS.ErrnoException) => {
+				if (error.code !== "EACCES" && error.code !== "EPERM") throw error;
+				const parent = dirname(w.root);
+				execFileSync("docker", ["run", "--rm", "--entrypoint", "rm", "-v", `${parent}:${parent}`, process.env.SANDBOX_TEST_IMAGE || "software-factory", "-rf", w.root]);
+			});
+		}
+	});
+
 	it("verifies the branch in a fresh verifier container and removes it and the temporary worktree", async () => {
 		const w = await scratchRepo(homedir());
 		const config = testConfig(w.repo, w.data, { SANDBOX: "docker", SANDBOX_IMAGE: process.env.SANDBOX_TEST_IMAGE || "software-factory", CACHE_VOLUME: "", VERIFY_CMD: "test -f README.md" });
@@ -214,6 +248,7 @@ describe("pipeline in the docker sandbox", { skip: (!docker || process.env.SF_DO
 		} finally {
 			await factory.close();
 			await removeContainer("factory-t-fvd");
+
 			await rm(w.root, { recursive: true, force: true }).catch((error: NodeJS.ErrnoException) => {
 				if (error.code !== "EACCES" && error.code !== "EPERM") throw error;
 				const parent = dirname(w.root);
