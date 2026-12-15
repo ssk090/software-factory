@@ -38,8 +38,12 @@ const USAGE = `usage: ff <command>
   run <ticket> [--fresh] [--gate] [--build] [--yes]
                              the whole pipeline without the spec gate (--gate: with it; --build: from an approved spec; --yes: accept triage)
   approve <ticket> [note]    approve a spec; the note goes to the coder
+  claims <ticket> [wait|warn]
+                             set this ticket's file-claim overlap policy (default from CLAIMS)
+}
   accept <ticket>            accept a READY triage report so the spec starts
   triggers [run <name>]      list scheduled triggers, or run one now
+
   steer <ticket> <message>   a message into the ticket's running agent step
   stop <ticket>              stop a ticket's pipeline (worktree and branch stay)
   pause <ticket>             pause a running ticket: it holds before its next phase and model request
@@ -367,6 +371,12 @@ async function main() {
 			const r = await call<{ step: string }>(config, `/api/tickets/${encodeURIComponent(ref)}/steer`, { text });
 			return console.log(`sent to ${r.step}`);
 		}
+		case "claims": {
+			const ref = ticketArg(args);
+			const mode = (args.find((a) => a === "wait" || a === "warn") ?? config.claimsMode) as "wait" | "warn";
+			const t = await call<Ticket>(config, `/api/tickets/${encodeURIComponent(ref)}/claims`, { mode });
+			return console.log(`claims policy for ${t.cid}: ${mode}`);
+		}
 		case "accept": {
 			const ref = ticketArg(args);
 			const t = await call<Ticket>(config, `/api/tickets/${encodeURIComponent(ref)}/accept-triage`, { by: "you" });
@@ -383,6 +393,7 @@ async function main() {
 			if (view.triggers.length === 0) return console.log(`no triggers configured (set TRIGGERS_FILE)`);
 			for (const t of view.triggers) console.log(`  ${t.name.padEnd(18)} ${t.enabled ? "on " : "off"} ${t.kind.padEnd(7)} ${t.cron || `${t.intervalSeconds}s`}  cap ${t.maxPerDay}/day  ${t.state ? `${t.state.lastResult} (${t.state.day}, ${t.state.count})` : "never"}`);
 			return;
+
 		}
 		case "stop": {
 			const ref = ticketArg(args);

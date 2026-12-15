@@ -161,7 +161,7 @@ export class FakeGitHost implements GitHost {
 
 export const lanes: Lanes = {
 	lanes: { spec: ["faux/faux-1"], code: ["faux/faux-1"], review: ["faux/other-1"], judge: ["faux/other-1"] },
-	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review", integrate: "code", triage: "review" },
+	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review", integrate: "code", triage: "review", intent: "review" },
 };
 
 const text = (message: Message | undefined) =>
@@ -206,6 +206,12 @@ export type Behaviour = {
 
 	/** Raw content of judge.json (a test of the judge's parser). */
 	judgeRaw?: string;
+	/** JSON written to RUN_DIR/claims.json by the planner (undefined: no claims file), or a function of the ticket id. */
+	claims?: unknown | ((ticketId: string) => unknown);
+	/** The file the coder commits (default file.txt), or a function of the ticket id. */
+	coderCommit?: string | ((ticketId: string) => string);
+	/** The base-move intent agent verdict (default HOLDS). */
+	intentVerdict?: "HOLDS" | "STALE";
 	/** Bash the integrator conflict agent runs (to resolve the merge and commit). */
 	integrator?: string;
 	/** The triage agent's status (NEEDS_INPUT adds a blocking question). */
@@ -220,6 +226,7 @@ export type Behaviour = {
 	badHandoffStubborn?: boolean;
 	/** Old runs: no sidecar for roles that had only Markdown reports (code and fix still write theirs). */
 	legacyReports?: boolean;
+
 };
 
 /**
@@ -310,7 +317,11 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			return write(`${run}/spec.md`, behaviour.badSpec ? "We are leveraging a robust approach in order to facilitate it.\nSTATUS: READY\n" : "AC-1: it works\nSTATUS: READY\n");
 		}
 		if (prompt.includes("# Agent: planner")) {
+			const ticketId = /TICKET=(\S+)/.exec(prompt)?.[1] ?? "";
+			const claimsValue = typeof behaviour.claims === "function" ? (behaviour.claims as (id: string) => unknown)(ticketId) : behaviour.claims;
+			if (claimsValue !== undefined) return bash(`${sidecar("plan")}printf '%s\n' '${JSON.stringify(claimsValue).replace(/'/g, "'\\''")}' > ${run}/claims.json && printf 'plan: AC-1 -> ac1.test\n' > ${run}/plan.md`);
 			if (acted && needsSidecar("plan")) return write(`${run}/plan-report.json`, reportFor("plan"));
+
 			return write(`${run}/plan.md`, `plan: AC-1 -> ac1.test\n${behaviour.testCmd ? `TEST_CMD: ${behaviour.testCmd}\n` : ""}${behaviour.coderBackend ? `Repos: repo (form, list), ${behaviour.coderBackend} (field)\n` : ""}`);
 		}
 		if (prompt.includes("# Agent: test writer")) {
@@ -327,7 +338,10 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			const backend = behaviour.coderBackend ? new RegExp(`\\b${behaviour.coderBackend}=(\\S+)`).exec(prompt)?.[1] : undefined;
 			const backendChange = backend ? `(cd ${backend} && echo api > api.txt && git add api.txt && git commit -qm "api: the field") >> ${run}/backend.log 2>&1; ` : "";
 			const pause = behaviour.coderSleep ? `touch ${run}/coder-started; sleep ${behaviour.coderSleep}; ` : "";
-			return bash(`${escape} ${extra}${backendChange}${pause}echo "port $PORT_BASE token \${CLICKUP_TOKEN:-none} $([ -f /.dockerenv ] && echo container || echo host)" > ${run}/cell.txt; echo code >> file.txt && git add file.txt && git commit -qm "code" && ${sidecar("code")}true`);
+			const coderTicket = /TICKET=(\S+)/.exec(prompt)?.[1] ?? "";
+			const commitFile = typeof behaviour.coderCommit === "function" ? behaviour.coderCommit(coderTicket) : (behaviour.coderCommit ?? "file.txt");
+			return bash(`${escape} ${extra}${backendChange}${pause}echo "port $PORT_BASE token \${CLICKUP_TOKEN:-none} $([ -f /.dockerenv ] && echo container || echo host)" > ${run}/cell.txt; mkdir -p "$(dirname ${commitFile})"; echo code >> ${commitFile} && git add ${commitFile} && git commit -qm "code" && ${sidecar("code")}true`);
+
 		}
 		if (prompt.includes("# Agent: coordinator")) {
 			const n = round;
@@ -365,9 +379,19 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			if (round === 1 && behaviour.reviewBody !== undefined) return bash(`${behaviour.reviewBash ? `${behaviour.reviewBash}; ` : ""}printf '%s' '${inline}' > ${run}/review-${round}.comments.json && printf '%b' ${JSON.stringify(behaviour.reviewBody)} > ${run}/review-${round}.md`);
 			const verdict = round === 1 ? 'P1 x\nVERDICT: FIX\n' : 'VERDICT: PASS\n';
 			return bash(`${behaviour.reviewBash ? `${behaviour.reviewBash}; ` : ""}printf '%s' '${inline}' > ${run}/review-${round}.comments.json && printf '${verdict}' > ${run}/review-${round}.md && ${report}true`);		}
-		if (prompt.includes("# Agent: fixer")) return bash(`echo fix >> file.txt && git commit -qam "fix" && ${sidecar("fix")}true`);
+		if (prompt.includes("# Agent: fixer")) {
+			const fixTicket = /TICKET=(\S+)/.exec(prompt)?.[1] ?? "";
+			const fixFile = typeof behaviour.coderCommit === "function" ? behaviour.coderCommit(fixTicket) : (behaviour.coderCommit ?? "file.txt");
+			return bash(`mkdir -p "$(dirname ${fixFile})"; echo fix >> ${fixFile} && git add ${fixFile} && git commit -qm "fix" && ${sidecar("fix")}true`);
+		}
+		if (prompt.includes("# Agent: intent")) {
+			const verdict = behaviour.intentVerdict ?? "HOLDS";
+			const n = Number(/intent-(\d+)\.md/.exec(prompt)?.[1] ?? "1");
+			return write(`${run}/intent-${n}.md`, `${verdict === "HOLDS" ? "The spec still holds after the base move." : "The base changed the API this ticket relies on."}\nVERDICT: ${verdict}\n`);
+		}
 		if (prompt.includes("# Agent: integrate")) {
 			return bash(behaviour.integrator ?? "git add -A && git commit --no-edit");
+
 		}
 		if (prompt.includes("# Agent: judge")) {
 			if (behaviour.judgeRaw !== undefined) return write(`${run}/judge.json`, behaviour.judgeRaw);

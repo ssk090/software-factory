@@ -32,6 +32,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { backendCache, type BackendPr, backendsDir, backendTree, commitsAhead, plannedRepos, prepareBackend, pushBackend, uncommitted } from "./backends.ts";
 import type { Config } from "./config.ts";
+import { ClaimsDoc, extendClaims, findClaimConflicts, parseClaims, pathConflict, registerClaims, releaseClaims } from "./claims.ts";
 import { writeTicketContext } from "./context.ts";
 import { createContext7Extension } from "./context7.ts";
 import { hasKnowledge } from "./knowledge.ts";
@@ -85,7 +86,7 @@ export type PipelineInput = {
 
 type Step = { role: string; round: number; attempt: number; conversationId: number; model: string; started: number };
 type Phase =
-	| "start" | "admit" | "fetch" | "models" | "worktree" | "triage" | "spec" | "plan" | "post-spec" | "gate" | "setup" | "verify-base"
+	| "start" | "admit" | "fetch" | "models" | "worktree" | "triage" | "spec" | "plan" | "post-spec" | "gate" | "claims" | "setup" | "verify-base"
 	| "test" | "code" | "verify-code" | "docs" | "runtime" | "sync-base" | "pr-summary" | "pr" | "review" | "fix" | "push-fix" | "pr-summary-2" | "judge" | "report";
 export type Checkpoint = {
 	phase: Phase;
@@ -127,6 +128,7 @@ export const PHASES: readonly { phase: Phase; label: string }[] = [
 	{ phase: "plan", label: "Plan" },
 	{ phase: "post-spec", label: "Post the spec" },
 	{ phase: "gate", label: "Wait for your approval" },
+	{ phase: "claims", label: "Claim files" },
 	{ phase: "setup", label: "Set up (SETUP_CMD)" },
 	{ phase: "verify-base", label: "Check the base branch" },
 	{ phase: "test", label: "Write failing tests" },
@@ -234,7 +236,7 @@ const sleep = (ms: number, signal: AbortSignal) =>
 const OUTPUTS: Record<string, (round: number) => string[]> = {
 	triage: () => ["triage.md"],
 	spec: () => ["spec.md", "spec-report.json"],
-	plan: () => ["plan.md", "plan-report.json"],
+	plan: () => ["plan.md", "plan-report.json", "claims.json"],
 	test: () => ["test-report.json"],
 	code: () => ["blocked.md", "code-report.json"],
 	docs: () => ["docs-report.json"],
@@ -249,7 +251,7 @@ const OUTPUTS: Record<string, (round: number) => string[]> = {
 const SETUP_PHASES = new Set<Phase>(["start", "admit", "fetch", "models", "worktree"]);
 /** Everything a fresh run removes from the run folder. */
 const RUN_OUTPUTS = [
-	"triage.md", "spec.md", "plan.md", "tests.md", "test-changes.md", "blocked.md", "docs.md", "fix-notes.md", "pr-title.txt",
+	"triage.md", "spec.md", "plan.md", "claims.json", "tests.md", "test-changes.md", "blocked.md", "docs.md", "fix-notes.md", "pr-title.txt",
 	"pr-body.md", "judge.json", "judge.txt", "verify-failed.md", "guard.log", "runtime.md", "test-red.log",
 	"spec-report.json", "plan-report.json", "test-report.json", "code-report.json", "docs-report.json", "review-report.json", "fix-report.json",
 ];
@@ -338,6 +340,7 @@ export function createPipeline(deps: PipelineDeps) {
 		if (name !== null) await removeContainer(name);
 		await removeEgress(config, endedTicket.cid);
 		await runtime.commit(async (tx) => {
+			releaseClaims(tx, await tx.doc(ClaimsDoc), task.input.ticketId);
 			await editTicket(tx, task.input.ticketId, (ticket) => {
 				edit(ticket);
 				ticket.slot = null;
@@ -1086,6 +1089,39 @@ export function createPipeline(deps: PipelineDeps) {
 		if (changed.length > 0) throw new Blocked(`${label} changed tests written from the spec without naming them in test-changes.md: ${changed.join(" ")}`);
 	};
 
+	/**
+	 * Coder/fixer changed files outside the plan's claims: extend the claim, or block when another
+	 * active ticket owns the area (no silent editing of someone else's area).
+	 */
+	const updateClaimsFromChanges = async (runtime: R, context: Context, ticket: Ticket, label: string, exclude: readonly string[] = []) => {
+		const claims = ticket.claims?.claims ?? [];
+		if (claims.length === 0) return;
+		const changed = (await gitOk(ticket.worktree!, "diff", "--name-only", "refs/remotes/origin/" + config.base + "...HEAD")).split("\n").filter((file) => file !== "" && !exclude.includes(file));
+		const repo = claims[0]!.repo;
+		const extra = changed.filter((file) => !claims.some((c) => c.paths.some((p) => pathConflict(file, p))));
+		if (extra.length === 0) return;
+		let conflicts: ReturnType<typeof findClaimConflicts> = [];
+		let added: string[] = [];
+		await runtime.commit(async (tx) => {
+			const doc = await tx.doc(ClaimsDoc);
+			const proposed = { repo, paths: extra };
+			conflicts = findClaimConflicts(doc.entries, ticket.id, [proposed]);
+			if (conflicts.length > 0) return undefined;
+			added = extendClaims(doc, ticket.id, ticket.cid, repo, extra);
+			if (added.length > 0) {
+				await editTicket(tx, ticket.id, (t) => {
+					const claim = t.claims?.claims.find((c) => c.repo === repo);
+					if (claim !== undefined) claim.paths = [...claim.paths, ...added];
+					addEvent(t, { kind: "claim", text: `${label} claim updated: +${added.join(", ")}` });
+				});
+			}
+			return undefined;
+		}, context);
+		if (conflicts.length > 0) {
+			throw new Blocked(`claim conflict: ${label} changed ${extra.join(", ")} claimed by ${conflicts.map((c) => `${c.cid} (${c.repo}:${c.path ?? c.symbol ?? ""})`).join("; ")}: update the plan/claims or ask for arbitration`);
+		}
+		if (added.length > 0) log(ticket, `${label} claim updated: +${added.join(", ")}`);
+	};
 	type Handler = (task: T, runtime: R, context: Context) => Promise<void>;
 	const phases: Record<Phase, Handler> = {
 		start: async (task, runtime, context) => {
@@ -1186,6 +1222,7 @@ export function createPipeline(deps: PipelineDeps) {
 			// Fresh: cut again from the base. If this phase runs twice (a crash before its checkpoint),
 			// nothing has happened in the new worktree yet, so cutting it again is harmless.
 			const how = await prepareWorktree(config.repo, config.base, ticket.branch!, ticket.worktree!, task.input.fresh);
+			const baseSha = (await git(config.repo, "rev-parse", "--verify", `refs/remotes/origin/${config.base}`)).stdout.trim();
 			let warmKey: string | null = null;
 			if (config.warmSetup && how === "new") {
 				const seed = await seedWorktreeFromWarm(config, ticket.worktree!, (line) => log(ticket, line));
@@ -1196,6 +1233,7 @@ export function createPipeline(deps: PipelineDeps) {
 					await note(runtime, context, ticket.id, { kind: "setup", level: "warn", text: "Warm base not used: normal SETUP_CMD will run" });
 				}
 			}
+
 			// Each backend repo on the same branch. One that cannot be cloned (no access, a typo) is skipped
 			// and said: a ticket that needs only REPO still runs.
 			const caches: string[] = [];
@@ -1249,12 +1287,22 @@ export function createPipeline(deps: PipelineDeps) {
 				}
 				log(ticket, `continues at ${resume.phase} (round ${resume.round}), where the last run stopped`);
 				await note(runtime, context, ticket.id, { kind: "run", text: `Continues at "${label(resume.phase)}", where the last run stopped` });
-				await advance(task, runtime, context, { ...resume, step: null, stepHead: null, polls: 0, freshDone: true, ...(how === "kept" ? {} : { warmSeed: warmKey }) });
+				await advance(task, runtime, context, { ...resume, step: null, stepHead: null, polls: 0, freshDone: true, ...(how === "kept" ? {} : { warmSeed: warmKey }) }, (t) => {
+					if (how !== "kept" && baseSha !== "") {
+						t.baseSha = baseSha;
+						t.checkedBaseSha = baseSha;
+					}
+				});
 				return;
 			}
 			const build = task.input.build || ticket.approved !== null;
 			if (build && !(await exists(join(ticket.run!, "spec.md")))) throw new Blocked("no spec.md in the run folder: run the spec stage first");
-			await advance(task, runtime, context, { phase: build ? "setup" : config.triage ? "triage" : "spec", polls: 0, warmSeed: warmKey });
+			await advance(task, runtime, context, { phase: build ? "setup" : config.triage ? "triage" : "spec", polls: 0, warmSeed: warmKey }, (t) => {
+				if (baseSha !== "") {
+					t.baseSha = baseSha;
+					t.checkedBaseSha = baseSha;
+				}
+			});
 		},
 		triage: async (task, runtime, context) => {
 			let ticket = await ticketOf(task, runtime, context);
@@ -1318,6 +1366,7 @@ export function createPipeline(deps: PipelineDeps) {
 				t.triage = { status: "READY", type, risk, accepted: t.triage?.accepted ?? null };
 			});
 
+
 		},
 		spec: async (task, runtime, context) => {
 			const before = await ticketOf(task, runtime, context);
@@ -1372,7 +1421,13 @@ export function createPipeline(deps: PipelineDeps) {
 			await readOnly(ticket, task.state.checkpoint.stepHead, "planner");
 			if ((await readText(join(ticket.run!, "plan.md"))).trim() === "") throw new Blocked("planner wrote no plan.md");
 			await requireHandoff(task, runtime, context, "plan", 1, stepFor(ticket, "plan", 1)!);
-			await advance(task, runtime, context, { phase: "post-spec", step: null });
+			const parsedClaims = parseClaims(await readText(join(ticket.run!, "claims.json")), "claims.json");
+			if (parsedClaims !== null && !parsedClaims.ok) throw new Blocked(`planner claims.json is not valid: ${parsedClaims.faults.join("; ")}`);
+			const claims = parsedClaims?.ok ? parsedClaims.claims : null;
+			await advance(task, runtime, context, { phase: "post-spec", step: null }, (t) => {
+				t.claims = claims === null ? null : { claims };
+				if (claims !== null) addEvent(t, { kind: "claim", text: `Planned claims: ${claims.length} repo(s), ${claims.reduce((n, c) => n + c.paths.length, 0)} path(s) (claims.json)` });
+			});
 		},
 		"post-spec": async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
@@ -1392,15 +1447,15 @@ export function createPipeline(deps: PipelineDeps) {
 				});
 			} else {
 				await setStatus(runtime, context, ticket, config.statuses.approved);
-				await advance(task, runtime, context, { phase: "setup", polls: 0 });
+				await advance(task, runtime, context, { phase: "claims", polls: 0 });
 			}
 		},
 		gate: async (task, runtime, context) => {
 			// Waits durably for you: Approve on the dashboard (`ff approve`), or move the ticket to S_APPROVED.
 			// With auto-approve on, it approves itself.
 			let ticket = await ticketOf(task, runtime, context);
-			// The gate waits for a person: the cell goes back to the queue, so other tickets run.
-			await releaseSlot(runtime, context, ticket);
+			// The gate waits for a person: the cell goes back to the queue while it waits.
+			if (ticket.approved === null) await releaseSlot(runtime, context, ticket);
 			const polls = task.state.checkpoint.polls;
 			// A change you asked for on the spec or the plan comes before your approval.
 			const pending = (ticket.revisions ?? []).find((r) => r.status === "queued" || r.status === "running");
@@ -1446,9 +1501,44 @@ export function createPipeline(deps: PipelineDeps) {
 			await applyApprovalNote(runtime, context, ticket);
 			await setStatus(runtime, context, ticket, config.statuses.working);
 			// It held no cell while it waited: take one again, then the build goes on from setup.
-			await advance(task, runtime, context, { phase: ticket.slot === null ? "admit" : "setup", polls: 0 }, (t) => {
+			await advance(task, runtime, context, { phase: ticket.slot === null ? "admit" : "claims", polls: 0 }, (t) => {
 				t.state = "running";
 			});
+		},
+		claims: async (task, runtime, context) => {
+			const ticket = await ticketOf(task, runtime, context);
+			const claims = ticket.claims?.claims ?? [];
+			if (claims.length === 0) {
+				await advance(task, runtime, context, { phase: ticket.slot === null ? "admit" : "setup", step: null, polls: 0 });
+				return;
+			}
+			const mode = ticket.claimsMode ?? config.claimsMode;
+			const polls = task.state.checkpoint.polls;
+			let conflicts: ReturnType<typeof findClaimConflicts> = [];
+			let already = Boolean(ticket.claimsActive);
+			await runtime.commit(async (tx) => {
+				const doc = await tx.doc(ClaimsDoc);
+				conflicts = findClaimConflicts(doc.entries, ticket.id, claims);
+				already = Object.values(doc.entries).some((e) => e.ticketId === ticket.id);
+				if (conflicts.length > 0 && mode === "wait") return undefined;
+				if (!already || conflicts.length > 0) registerClaims(tx, doc, ticket.id, ticket.cid, claims);
+				if (!already) await editTicket(tx, ticket.id, (t) => {
+					t.claimsActive = true;
+					addEvent(t, conflicts.length === 0
+						? { kind: "claim", text: `Claims registered: ${claims.length} repo(s), ${claims.reduce((n, c) => n + c.paths.length, 0)} path(s)` }
+						: { kind: "claim", level: "warn", text: `Claim overlap with ${conflicts.map((c) => c.cid).join(", ")} (${conflicts.map((c) => `${c.repo}:${c.path ?? c.symbol ?? ""}`).slice(0, 4).join("; ")}): proceeding with warning (CLAIMS=warn)` });
+				});
+				return undefined;
+			}, context);
+			if (conflicts.length > 0 && mode === "wait") {
+				if (polls === 0) {
+					await note(runtime, context, ticket.id, { kind: "claim", level: "warn", text: `Waiting for claim: ${conflicts.map((c) => `${c.cid} (${c.repo}:${c.path ?? c.symbol ?? ""})`).slice(0, 4).join("; ")}` });
+				}
+				await advance(task, runtime, context, { polls: polls + 1 });
+				await nap(gatePollMs, runtime.signal, ticket.id);
+				return;
+			}
+			await advance(task, runtime, context, { phase: "setup", step: null, polls: 0 });
 		},
 		setup: async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
@@ -1531,6 +1621,7 @@ export function createPipeline(deps: PipelineDeps) {
 			await onBranch(ticket, "coder");
 			await keptTests(ticket, task.state.checkpoint.frozen, "coder");
 			if ((await gitOk(ticket.worktree!, "rev-list", "--count", `refs/remotes/origin/${config.base}..HEAD`)) === "0") throw new Blocked("coder made no commits");
+			await updateClaimsFromChanges(runtime, context, ticket, "coder", Object.keys(task.state.checkpoint.frozen));
 			await advance(task, runtime, context, { phase: "verify-code", step: null });
 		},
 		"verify-code": async (task, runtime, context) => {
@@ -1615,7 +1706,9 @@ export function createPipeline(deps: PipelineDeps) {
 			if (killed && (await canRepair(task, "sync-base"))) throw new Repairable("killed", "VERIFY_CMD was killed after the base merge (out of memory or SIGKILL)", `$ ${await verifyCommand()}\n${tail}`);
 			if (killed) throw new Blocked(`VERIFY_CMD was killed after the base merge (out of memory or SIGKILL, verify-sync.log): ${KILLED_HELP}`);
 			if (!ok && !task.state.checkpoint.baselineRed) throw new Repairable("verify", "VERIFY_CMD fails after the base merge (verify-sync.log)", `$ ${await verifyCommand()}\n${tail}`);
+			const syncedBaseSha = (await git(ticket.worktree!, "rev-parse", `refs/remotes/origin/${config.base}`)).stdout.trim();
 			await advance(task, runtime, context, { phase: "pr-summary", step: null }, (t) => {
+				if (syncedBaseSha !== "") t.checkedBaseSha = syncedBaseSha;
 				addEvent(t, { kind: "git", text: moved ? `Merged origin/${config.base} into ${t.branch}` : `The base did not move: origin/${config.base} is already in ${t.branch}` });
 				if (config.verifyCmd) {
 					addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `VERIFY_CMD ${ok ? "passes" : "fails"} after the base merge (verify-sync.log)` });
@@ -1711,6 +1804,7 @@ export function createPipeline(deps: PipelineDeps) {
 			await requireHandoff(task, runtime, context, "fix", round, stepFor(ticket, "fix", round)!);
 			await onBranch(ticket, "fixer");
 			await keptTests(ticket, task.state.checkpoint.frozen, "fixer");
+			await updateClaimsFromChanges(runtime, context, ticket, "fixer", Object.keys(task.state.checkpoint.frozen));
 			// A failure goes to the next reviewer as verify-failed.md, who must count it as a P1.
 			const { ok, retried, ms: fixMs } = await verify(ticket, 3 + round, task.state.checkpoint.baselineRed, context, `verify-${3 + round}.log`, 1, true);
 			await advance(task, runtime, context, { phase: "push-fix", step: null, fixed: true }, (t) => {
@@ -1963,6 +2057,7 @@ export function createPipeline(deps: PipelineDeps) {
 			if (container_ !== null) await removeContainer(container_);
 			await removeEgress(config, abortedTicket.cid);
 			await runtime.commit(async (tx) => {
+				releaseClaims(tx, await tx.doc(ClaimsDoc), task.input.ticketId);
 				await editTicket(tx, task.input.ticketId, (t) => {
 					t.state = "stopped";
 					t.slot = null;

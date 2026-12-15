@@ -6355,6 +6355,28 @@
             ),
           );
         if (t.blocked) box.push(el("div", { class: "error" }, t.blocked));
+        if (t.baseMoved)
+          box.push(
+            el(
+              "div",
+              { class: t.baseMoved.stale ? "error" : "notice" },
+              `Base moved to ${t.baseMoved.sha.slice(0, 7)}: ${t.baseMoved.reason}`,
+            ),
+          );
+        const myClaims = (t.claims && t.claims.claims) || [];
+        if (myClaims.length > 0) {
+          const others = (data.claims || []).filter((c) => c.ticketId !== t.id);
+          box.push(
+            el(
+              "div",
+              { class: "muted" },
+              `Claims: ${myClaims.flatMap((c) => c.paths.map((p) => `${c.repo}:${p}`)).slice(0, 12).join(", ") || "(none)"}` +
+                (others.length > 0
+                  ? ` · other active claims: ${others.map((c) => `${c.cid} ${c.repo}:${c.paths.slice(0, 2).join(" ")}`).slice(0, 6).join("; ")}`
+                  : ""),
+            ),
+          );
+        }
         const buttons = el("div", { class: "bar" });
         const DONE = {
           pause: "paused",

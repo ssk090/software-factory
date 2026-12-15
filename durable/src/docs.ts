@@ -181,6 +181,19 @@ export type Ticket = {
 	modelsChosen?: boolean;
 	/** What happened, oldest first (at most MAX_EVENTS). Tickets from before events have none. */
 	events: TicketEvent[];
+	/** The planned file/symbol claims of this ticket (RUN_DIR/claims.json). */
+	claims?: { claims: { repo: string; paths: string[]; symbols?: string[] }[] } | null;
+	/** Per-ticket claim policy override (CLAIMS=wait|warn). */
+	claimsMode?: "wait" | "warn" | null;
+	/** Whether the ticket's claims are currently in the active registry. */
+	claimsActive?: boolean;
+	/** The base commit the ticket's worktree was cut from, and the last base checked for revalidation. */
+	baseSha?: string | null;
+	checkedBaseSha?: string | null;
+	/** The latest base-move revalidation result for the board/dashboard. */
+	baseMoved?: { sha: string; stale: boolean; files: string[]; reason: string; at: number } | null;
+	/** Number of intent checks run for base moves. */
+	intentChecks?: number;
 	/** Context7 docs_search queries used by this ticket (capped by CONTEXT7_MAX_QUERIES). */
 	docsQueries?: number;
 	/** The validated machine report of each stage step, by step name (handoffs.ts). */

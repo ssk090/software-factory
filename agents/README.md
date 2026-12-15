@@ -14,7 +14,7 @@ conversation when the factory runs again.
 | orchestrator | the pipeline task (code, not an LLM) | tracker, agent outputs | ticket status, comments, worktree, push, PR |
 | triage agent (optional, `TRIAGE=1`) | `triage.md` | ticket, comments, code | `triage.md` (type, risk, areas, questions; ends with STATUS: READY or NEEDS_INPUT) |
 | spec writer | `spec.md` | ticket, comments | `spec.md` (ends with STATUS: READY or NEEDS_INPUT), `spec-report.json` |
-| planner | `plan.md` | spec | `plan.md` (AC to test to code), `plan-report.json` |
+| planner | `plan.md` | spec | `plan.md` (AC to test to code), `plan-report.json`, `claims.json` (repos, paths, symbols) |
 | test writer | `test.md` | spec, plan | failing tests committed first, `tests.md`, `test-report.json` |
 | coder | `code.md` | spec, plan, tests, comments | commits that make the tests pass, or `blocked.md`; `code-report.json` |
 | docs writer | `docs.md` (optional) | diff, spec | docs commits, `docs.md`, `docs-report.json` |
@@ -25,6 +25,7 @@ conversation when the factory runs again.
 | fixer | `fix.md` | latest review | commits, `fix-notes.md`, `fix-report.json` |
 | coordinator | `coordinate.md` | `failure-N.md` (a failed check, a refused push, a secret the scan found), spec, plan, tests | a fix on the branch, `repair-N.md` (ends with LESSON:), or `blocked.md` |
 | judge | `judge.md` | everything, plus the real diff | `judge.json`: criteria met, hallucinations, score, prompt fixes |
+| intent checker (base moves) | `intent.md` | spec, plan, base diff, merged HEAD | `intent-N.md` (ends with VERDICT: HOLDS or STALE) |
 | integrator (`ff integrate`) | `integrate.md` | conflicted integration worktree, both sides' commits | resolved conflicts and the merge commit (or a clean code fix), never a push |
 
 ## Typed handoffs
@@ -38,6 +39,7 @@ fallback for older run folders that have no sidecar; `judge.json` keeps its shap
 against the judge schema (best effort, never blocks). The pipeline derives the facts it needs from
 the validated handoff when present: the plan's `testCmd` and `repos`, the review's `verdict` and
 inline `comments`, and the coder's blocked status.
+
 
 Flow: spec -> planner -> (human gate) -> test writer -> coder -> docs -> runtime (UI change, RUNTIME_CHECK=1) -> sync the base -> PR summary -> draft PR -> review <-> fix -> PR summary again -> judge -> ready. The coordinator runs between phases when a check the factory runs fails. The checks are a refused push, the secret scan, and VERIFY_CMD after the coder's second try. The phase runs again after its repair.
 
