@@ -197,6 +197,12 @@ export type Behaviour = {
 
 	/** Raw content of judge.json (a test of the judge's parser). */
 	judgeRaw?: string;
+	/** JSON written to RUN_DIR/task-graph.json by the planner. */
+	taskGraph?: unknown;
+	/** Files each sub-task id commits (sequential sub-agents). */
+	subtaskFiles?: Record<string, Record<string, string>>;
+	/** Markdown for a parallel review lens. */
+	reviewLens?: (lens: string, round: number) => string;
 };
 
 /**
@@ -240,13 +246,26 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		if (prompt.includes("# Agent: spec writer")) {
 			return write(`${run}/spec.md`, behaviour.badSpec ? "We are leveraging a robust approach in order to facilitate it.\nSTATUS: READY\n" : "AC-1: it works\nSTATUS: READY\n");
 		}
-		if (prompt.includes("# Agent: planner")) return write(`${run}/plan.md`, `plan: AC-1 -> ac1.test\n${behaviour.testCmd ? `TEST_CMD: ${behaviour.testCmd}\n` : ""}${behaviour.coderBackend ? `Repos: repo (form, list), ${behaviour.coderBackend} (field)\n` : ""}`);
+		if (prompt.includes("# Agent: planner")) {
+			if (behaviour.taskGraph !== undefined) {
+				const json = JSON.stringify(behaviour.taskGraph).replace(/'/g, "'\\''");
+				return bash(`printf '%s\n' '${json}' > ${run}/task-graph.json && printf 'plan: AC-1 -> ac1.test\n${behaviour.testCmd ? `TEST_CMD: ${behaviour.testCmd}\n` : ""}' > ${run}/plan.md`);
+			}
+			return write(`${run}/plan.md`, `plan: AC-1 -> ac1.test\n${behaviour.testCmd ? `TEST_CMD: ${behaviour.testCmd}\n` : ""}${behaviour.coderBackend ? `Repos: repo (form, list), ${behaviour.coderBackend} (field)\n` : ""}`);
+		}
 		if (prompt.includes("# Agent: test writer")) {
 			const tests = behaviour.testUncommitted ?? 'echo "test AC-1" > ac1.test && git add ac1.test && git commit -qm "test: AC-1 (red)"';
 			return bash(`${tests} && echo "AC-1 -> ac1.test" > ${run}/tests.md`);
 		}
 		if (prompt.includes("# Agent: coder") && behaviour.coderGivesUp) {
 			return bash(`echo code >> file.txt; echo ${JSON.stringify(behaviour.coderGivesUp)} > ${run}/blocked.md`);
+		}
+		const subtask = /Sub-task \d+\/\d+ \(([^)]+)\)/.exec(prompt)?.[1];
+		if (prompt.includes("# Agent: coder") && subtask !== undefined && behaviour.subtaskFiles !== undefined) {
+			const files = behaviour.subtaskFiles[subtask] ?? {};
+			const q = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+			const writes = Object.entries(files).map(([path, content]) => `mkdir -p "$(dirname ${path})" && printf '%s' ${q(content)} > ${path}`).join(" && ");
+			return bash(`${writes} && git add -A && git commit -qm "subtask ${subtask}"`);
 		}
 		if (prompt.includes("# Agent: coder")) {
 			const escape = "{ git update-ref refs/heads/main HEAD; git branch other-ticket; git tag v-agent; } >" + `${run}/escape.log 2>&1;`;
@@ -286,12 +305,17 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		if (prompt.includes("# Agent: runtime checker")) return write(`${run}/runtime.md`, "Checked the form in the browser.\nVERDICT: PASS\n");
 		if (prompt.includes("# Agent: PR summary")) return bash(`${behaviour.summaryBash ? `${behaviour.summaryBash}; ` : ""}echo "title ${round}" > ${run}/pr-title.txt && echo body > ${run}/pr-body.md`);
 		if (prompt.includes("# Agent: code reviewer")) {
+			const lens = /Parallel review lens: ([a-z0-9_-]+)/.exec(prompt)?.[1];
+			if (lens !== undefined) {
+				const body = behaviour.reviewLens?.(lens, round) ?? "P3 ok: nothing blocking.\nVERDICT: PASS\n";
+				return bash(`printf '%b' ${JSON.stringify(body)} > ${run}/review-${round}-${lens}.md`);
+			}
 			// Round 1 also leaves an inline comment with a one-click suggestion (and one malformed entry the factory drops).
 			const inline = round === 1 ? JSON.stringify([{ path: "file.txt", line: 1, body: "🔴 issue (blocking): **x**\n\n```suggestion\nfix\n```" }, { path: "file.txt" }]) : "[]";
 			if (round === 1 && behaviour.reviewBody !== undefined) return bash(`${behaviour.reviewBash ? `${behaviour.reviewBash}; ` : ""}printf '%s' '${inline}' > ${run}/review-${round}.comments.json && printf '%b' ${JSON.stringify(behaviour.reviewBody)} > ${run}/review-${round}.md`);
 			const verdict = round === 1 ? 'P1 x\nVERDICT: FIX\n' : 'VERDICT: PASS\n';
 			return bash(`${behaviour.reviewBash ? `${behaviour.reviewBash}; ` : ""}printf '%s' '${inline}' > ${run}/review-${round}.comments.json && printf '${verdict}' > ${run}/review-${round}.md`);		}
-		if (prompt.includes("# Agent: fixer")) return bash(`echo fix >> file.txt && git commit -qam "fix"`);
+		if (prompt.includes("# Agent: fixer")) return bash(`f=file.txt; [ -f "$f" ] || f=$(git ls-files | head -1); echo fix >> "$f" && git add "$f" && git commit -qm "fix"`);
 		if (prompt.includes("# Agent: judge")) {
 			if (behaviour.judgeRaw !== undefined) return write(`${run}/judge.json`, behaviour.judgeRaw);
 			return write(`${run}/judge.json`, JSON.stringify({ score: 4, summary: "done", criteria: [{ id: "AC-1", text: "it works", status: "met", evidence: "ac1.test" }], spec_gaps: [], hallucinations: [], out_of_scope: [], prompt_suggestions: [{ agent: "code", problem: "thin tests", suggestion: "run the full suite before you commit" }] }));

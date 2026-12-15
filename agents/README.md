@@ -13,7 +13,7 @@ conversation when the factory runs again.
 |---|---|---|---|
 | orchestrator | the pipeline task (code, not an LLM) | tracker, agent outputs | ticket status, comments, worktree, push, PR |
 | spec writer | `spec.md` | ticket, comments | `spec.md` (ends with STATUS: READY or NEEDS_INPUT) |
-| planner | `plan.md` | spec | `plan.md` (AC to test to code) |
+| planner | `plan.md` | spec | `plan.md` (AC to test to code), `task-graph.json` for complex tickets |
 | test writer | `test.md` | spec, plan | failing tests committed first, `tests.md` |
 | coder | `code.md` | spec, plan, tests, comments | commits that make the tests pass, or `blocked.md` |
 | docs writer | `docs.md` (optional) | diff, spec | docs commits, `docs.md` |

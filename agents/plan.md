@@ -18,5 +18,8 @@ Do this:
    - A "Diagram" section with one Mermaid flowchart in a ```mermaid code block: each acceptance criterion, the test that proves it, and the files that change, in the order of the work. At most 15 nodes.
    Write it in Simplified Technical English (the rules follow below).
 3. Use the smallest complete change. No new dependencies. No extra scope.
+4. For a complex ticket (many independent areas, files or acceptance criteria), write RUN_DIR/task-graph.json next to plan.md, valid JSON object only:
+   `{"tasks": [{"id": "t1", "title": "short title", "acIds": ["AC-1"], "files": ["owned path or dir/"], "repos": ["repo"], "dependencies": [], "testFiles": ["test path"], "doneCheck": "shell command"}]}`
+   Every acceptance criterion must map to at least one task, no two tasks may own the same or overlapping write path, dependencies must be acyclic, and every task needs a `testFiles` entry or a `doneCheck`. Keep tasks small and reusable; the factory runs them one by one in the same worktree and blocks a task that edits a file outside its owned paths. Skip this file for simple tickets.
 
 Reply with one short line when done.

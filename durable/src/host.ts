@@ -21,6 +21,7 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { backendCache, backendsDir, backendTree, removeBackendTree } from "./backends.ts";
+import { budgetState, ticketUsage } from "./budget.ts";
 import type { Config } from "./config.ts";
 import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, TicketDoc, TicketIndex } from "./docs.ts";
 import { containerName, dockerEnv, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
@@ -29,9 +30,10 @@ import type { GitHost } from "./github.ts";
 import { chain, type Lanes, modelName, parseModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
 import { learn } from "./lessons.ts";
 import { createPipeline, duration, type PipelineInput, sumUsage } from "./pipeline.ts";
+import { escalateRoute, type TaskType } from "./router.ts";
 import { FactoryAgent } from "./roles.ts";
 import { createSentrySync, mergeSync, type SentryApi, ticketFor } from "./sentry.ts";
-import { Throttle, type ThrottleStatus } from "./throttle.ts";
+import { Throttle, type ThrottleStatus, usd } from "./throttle.ts";
 import { TicketGone, type Tracker } from "./tracker.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -393,7 +395,14 @@ export class Factory {
 		const conversation = await this.harness.conversation(step.conversationId as ConversationId, context);
 		if (conversation === undefined) throw new Error(`the conversation of ${step.name} is gone`);
 		await conversation.submit({ type: "input", content: `${STEER_PREFIX}\n\n${text.trim()}`, whenBusy: "steer" }, context);
-		await this.edit(ticketId, (t) => addEvent(t, { kind: "control", step: step.name, text: `Steer sent to ${step.name}: ${text.trim().slice(0, 300)}` }));
+		await this.edit(ticketId, (t) => {
+			addEvent(t, { kind: "control", step: step.name, text: `Steer sent to ${step.name}: ${text.trim().slice(0, 300)}` });
+			if (t.route) {
+				const r = escalateRoute({ tier: t.route.tier ?? "low", taskType: (t.route.taskType ?? "coding") as TaskType, complexity: t.route.complexity ?? 1, start: t.route.start, reason: "" }, "steer");
+				t.route = { ...t.route, start: r.start, tier: r.tier, reason: r.reason };
+				addEvent(t, { kind: "models", text: `Route re-escalated on steer: ${r.tier} tier` });
+			}
+		});
 		return { step: step.name };
 	}
 
@@ -413,6 +422,11 @@ export class Factory {
 			const revisions = t.revisions;
 			revisions.push({ id: String(revisions.length + 1), file: input.file as "spec.md" | "plan.md", quote: input.quote.slice(0, 4000), comment: comment.slice(0, 4000), status: "queued", at: Date.now(), ended: null, error: null });
 			addEvent(t, { kind: "gate", text: `Change asked on ${input.file}: ${comment.slice(0, 200)}` });
+			if (t.route) {
+				const r = escalateRoute({ tier: t.route.tier ?? "low", taskType: (t.route.taskType ?? "coding") as TaskType, complexity: t.route.complexity ?? 1, start: t.route.start, reason: "" }, "revision");
+				t.route = { ...t.route, start: r.start, tier: r.tier, reason: r.reason };
+				addEvent(t, { kind: "models", text: `Route re-escalated on a revision: ${r.tier} tier` });
+			}
 		});
 		this.wake(ticketId);
 		return (await this.ticket(ticketId))!;
@@ -554,8 +568,20 @@ export class Factory {
 			ticketId = this.sessions.get(sessionId);
 		}
 		if (ticketId === undefined) return null;
-		const paused = (await this.ticket(ticketId))?.paused;
-		return paused ? `${ticketId} is paused (${paused.reason === BUDGET ? this.throttle.budgetText() : `by ${paused.reason}`})` : null;
+		const ticket = await this.ticket(ticketId);
+		if (ticket?.paused) return `${ticketId} is paused (${ticket.paused.reason === BUDGET ? this.throttle.budgetText() : `by ${ticket.paused.reason}`})`;
+		if (ticket !== undefined) {
+			const limit = ticket.budgetUsd ?? this.deps.config.ticketBudgetUsd;
+			if (limit > 0) {
+				let spent = ticketUsage(ticket).cost;
+				for (const step of ticket.steps) if (step.status === "running") spent += (await this.stepUsage(step.conversationId))?.cost ?? 0;
+				if (spent >= limit) {
+					if (ticket.paused === null) await this.pause(ticketId, "ticket budget").catch(() => undefined);
+					return `${ticketId} is paused (ticket budget reached: ${usd(spent)} of ${usd(limit)}; raise it with ff budget ${ticket.cid} <usd>)`;
+				}
+			}
+		}
+		return null;
 	}
 
 	/** Model use: today's spend and limits, and what is waiting. */
@@ -714,6 +740,29 @@ export class Factory {
 		} finally {
 			state.dispose();
 		}
+	}
+
+	/** Set a ticket's budget in USD (0 = no per-ticket limit); raising it resumes a paused ticket. */
+	async setBudget(ref: string, budgetUsd: number): Promise<Ticket> {
+		if (!Number.isFinite(budgetUsd) || budgetUsd < 0) throw new Error("budget must be a number >= 0");
+		const ticketId = await this.deps.tracker.resolve(ref);
+		if ((await this.ticket(ticketId)) === undefined) throw new Error(`the factory has not seen ticket ${ref}`);
+		await this.edit(ticketId, (t) => {
+			t.budgetUsd = budgetUsd;
+			addEvent(t, { kind: "budget", text: budgetUsd > 0 ? `Ticket budget set to ${usd(budgetUsd)}` : "Ticket budget cleared" });
+			if (t.paused?.reason === "ticket budget") {
+				const spent = ticketUsage(t).cost;
+				if (budgetUsd === 0 || budgetUsd > spent) {
+					const held = Date.now() - t.paused.at;
+					const step = t.steps.findLast((s) => s.status === "running");
+					if (step) step.pausedMs = (step.pausedMs ?? 0) + held;
+					t.paused = null;
+					addEvent(t, { kind: "budget", text: `Continued: ticket budget raised to ${budgetUsd > 0 ? usd(budgetUsd) : "none"} after ${duration(held)}` });
+				}
+			}
+		});
+		this.wake(ticketId);
+		return (await this.ticket(ticketId))!;
 	}
 
 	/**

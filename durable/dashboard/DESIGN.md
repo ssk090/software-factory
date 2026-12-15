@@ -107,6 +107,7 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.banner` | Alert (warning) | the budget is spent; above everything on the page |
 | `.notice` | Alert (warning), inline | the ticket is paused, why, and what happens next |
 | `.chip.sm` | Badge, small | inside dense rows (steps, log levels) |
+| Detail budget bar | muted text + Input + Button | spend, tokens, ticket budget, remaining and the plan estimate, with a Set budget control calling `POST /api/tickets/:id/budget` |
 
 ### Status vocabulary
 | Ticket state | Badge | Text |

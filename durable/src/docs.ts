@@ -113,7 +113,7 @@ export type Ticket = {
 	slot: number | null;
 	specStatus: "READY" | "NEEDS_INPUT" | null;
 	approved: { at: number; note: string } | null;
-	verify: { round: number; ok: boolean; log: string }[];
+	verify: { round: number; ok: boolean; log: string; ms?: number }[];
 	reviews: { round: number; verdict: "PASS" | "FIX"; file: string }[];
 	pr: string | null;
 	/** The draft PRs the factory opened in backend repos (BACKEND_REPOS), by repo name. */
@@ -144,8 +144,18 @@ export type Ticket = {
 	autoApprove?: boolean;
 	/** Your model for a role on this ticket (role -> "<provider>/<model>"): first in that role's chain. */
 	models?: Record<string, string>;
-	/** Jev's routing for this ticket: where each chain starts, and what Jev said (null: no Jev). */
-	route?: { start: number; jev: string | null } | null;
+	/** Jev's routing and the router's tier/task decision for this ticket. */
+	route?: { start: number; jev: string | null; tier?: "low" | "medium" | "high"; taskType?: string; reason?: string | null; family?: string | null; consequence?: number | null; complexity?: number | null } | null;
+	/** Per-ticket budget in USD (0 or unset: TICKET_BUDGET_USD default). */
+	budgetUsd?: number;
+	/** Cost/token/time estimate after the spec and plan. */
+	estimate?: { tokensMin: number; tokensMax: number; costMin: number; costMax: number; checkSeconds: number; reason: string; at: number } | null;
+	/** Sub-agent task graph (RUN_DIR/task-graph.json) for complex tickets. */
+	taskGraph?: { tasks: { id: string; title: string; acIds: string[]; files: string[]; dependencies?: string[]; doneCheck?: string; testFiles?: string[]; repos?: string[] }[] } | null;
+	/** Parallel review lenses for the current round. */
+	lensReviews?: { round: number; items: { lens: string; conversationId: number; model: string; done: boolean; error: string | null }[] } | null;
+	/** Ticket type when known (Jev family or triage): bug, feature or chore. */
+	type?: "bug" | "feature" | "chore" | null;
 	/** The run waits at "Select models" until you confirm the models (the dashboard's switch). */
 	pickModels?: boolean;
 	/** You confirmed the models for this run. */

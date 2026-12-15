@@ -5940,6 +5940,37 @@
             ),
           );
         if (t.blocked) box.push(el("div", { class: "error" }, t.blocked));
+        if (data.budget) {
+          const b = data.budget;
+          const input = el("input", { type: "number", min: "0", step: "0.5", value: String(b.limit || ""), "aria-label": "Ticket budget in USD", style: "width: 90px" });
+          box.push(
+            el(
+              "div",
+              { class: "bar" },
+              el(
+                "span",
+                { class: "muted" },
+                `Spend ${money(b.spent)} · ${b.tokens} tokens` +
+                  (b.limit > 0 ? ` of budget ${money(b.limit)} (${money(b.remaining || 0)} left)` : " · no ticket budget") +
+                  (b.estimate ? ` · estimated ${money(b.estimate.costMin)} to ${money(b.estimate.costMax)}` : ""),
+              ),
+              el("span", { class: "grow" }),
+              input,
+              el(
+                "button",
+                {
+                  class: "act sm",
+                  onclick: (e) =>
+                    act(e.target, async () => {
+                      await api(`/api/tickets/${t.id}/budget`, { usd: Number(input.value) || 0 });
+                      flash(`budget for ${t.cid} saved`);
+                    }),
+                },
+                "Set budget",
+              ),
+            ),
+          );
+        }
         const buttons = el("div", { class: "bar" });
         const DONE = {
           pause: "paused",

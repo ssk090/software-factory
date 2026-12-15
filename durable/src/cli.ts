@@ -31,6 +31,7 @@ const USAGE = `usage: ff <command>
   run <ticket> [--fresh] [--gate] [--build]
                              the whole pipeline without the spec gate (--gate: with it; --build: from an approved spec)
   approve <ticket> [note]    approve a spec; the note goes to the coder
+  budget <ticket> <usd>      set a ticket's model spend cap (0 = none); raising it resumes a paused ticket
   steer <ticket> <message>   a message into the ticket's running agent step
   stop <ticket>              stop a ticket's pipeline (worktree and branch stay)
   pause <ticket>             pause a running ticket: it holds before its next phase and model request
@@ -340,6 +341,13 @@ async function main() {
 			const r = await call<{ step: string }>(config, `/api/tickets/${encodeURIComponent(ref)}/steer`, { text });
 			return console.log(`sent to ${r.step}`);
 		}
+		case "budget": {
+			const ref = ticketArg(args);
+			const value = Number(args.filter((a) => a !== ref).at(-1));
+			if (!Number.isFinite(value) || value < 0) fail("usage: ff budget <ticket> <usd>");
+			const t = await call<Ticket>(config, `/api/tickets/${encodeURIComponent(ref)}/budget`, { usd: value });
+			return console.log(`budget for ${t.cid}: ${value > 0 ? `$${value.toFixed(2)}` : "none"}`);
+		}
 		case "stop": {
 			const ref = ticketArg(args);
 			await call(config, `/api/tickets/${encodeURIComponent(ref)}/stop`, {});
@@ -401,6 +409,10 @@ async function main() {
 			console.log(line(t));
 			console.log(`  branch ${t.branch}  worktree ${t.worktree}  run ${t.run}`);
 			for (const s of t.steps) console.log(`  ${s.name.padEnd(16)} ${s.status.padEnd(8)} ${s.model}${s.error ? `  ${s.error}` : ""}`);
+			const spent = t.steps.reduce((n, s) => n + (s.usage?.cost ?? 0), 0);
+			const tokens = t.steps.reduce((n, s) => n + (s.usage?.tokens ?? 0), 0);
+			const limit = t.budgetUsd ?? config.ticketBudgetUsd;
+			console.log(`  spend $${spent.toFixed(2)}, ${tokens} tokens${limit > 0 ? ` of budget $${limit.toFixed(2)}` : ""}${t.estimate ? ` (estimated $${t.estimate.costMin.toFixed(2)}-$${t.estimate.costMax.toFixed(2)})` : ""}`);
 			return;
 		}
 		case "sentry": {

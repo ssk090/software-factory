@@ -15,6 +15,7 @@ import type { Ticket } from "./docs.ts";
 import type { Factory } from "./host.ts";
 import { branchChanges, stepDiff } from "./diff.ts";
 import { git } from "./git.ts";
+import { budgetState } from "./budget.ts";
 import { Metrics } from "./metrics.ts";
 import { PHASES } from "./pipeline.ts";
 import { score } from "./sentry.ts";
@@ -287,6 +288,11 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 					return json(res, 200, await factory.setTicketModels(ticketId, change).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
 				}
 				if (action === "approve") return json(res, 200, await factory.approve(ticketId, typeof input.note === "string" ? input.note.slice(0, 20_000) : ""));
+				if (action === "budget") {
+					const value = Number(input.usd);
+					if (!Number.isFinite(value) || value < 0) throw new HttpFail(400, "usd must be a number >= 0");
+					return json(res, 200, await factory.setBudget(ticketId, value).catch((e: unknown) => { throw new HttpFail(409, e instanceof Error ? e.message : String(e)); }));
+				}
 				if (action === "stop") return json(res, 200, (await factory.stop(ticketId), { ok: true }));
 				// Not running, not paused, or the budget is spent: the request conflicts with the ticket's state.
 				const conflict = (error: unknown): never => {
@@ -380,7 +386,7 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 		for (const name of ["spec.md", "plan.md", "tests.md", "blocked.md", "verify-failed.md", "judge.txt", ...new Set([...ticket.reviews.map((r) => r.file), ...(ticket.steps ?? []).filter((s) => s.role === "review").map((s) => `review-${s.round}.md`)]), ...logs]) files[name] = await runFile(ticket, name);
 		// A running step's usage so far (an ended step carries its own).
 		const steps = await Promise.all((ticket.steps ?? []).map(async (s) => (s.usage == null ? { ...s, usage: await factory.stepUsage(s.conversationId) } : s)));
-		return { ticket: { ...ticket, steps, events: ticket.events ?? [], paused: ticket.paused ?? null }, files, phases: PHASES };
+		return { ticket: { ...ticket, steps, events: ticket.events ?? [], paused: ticket.paused ?? null }, files, phases: PHASES, budget: budgetState(ticket, factory.deps.config.ticketBudgetUsd) };
 	};
 	/**
 	 * The dashboard's state as server-sent events: the overview, and the ticket named by ?ticket=,
