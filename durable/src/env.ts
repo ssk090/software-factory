@@ -131,6 +131,10 @@ export async function ensureContainer(options: {
 	gitDir: string;
 	cacheVolume: string;
 	extraArgs: readonly string[];
+	/** Dedicated Docker network (the per-ticket internal egress network). */
+	network?: string;
+	/** Environment baked into the container (egress proxy variables; no secrets). */
+	env?: Record<string, string>;
 	/** The code index: mounted read-only at the same path, with INDEX_DIR/INDEX_SCOPE set. */
 	index?: { dir: string; scope: string } | null;
 }): Promise<void> {
@@ -152,6 +156,8 @@ export async function ensureContainer(options: {
 		: [];
 	const started = await run("docker", [
 		"run", "-d", "--name", options.name, "--init", "--label", "software-factory=1",
+		...(options.network ? ["--network", options.network] : []),
+		...Object.entries(options.env ?? {}).flatMap(([key, value]) => ["-e", `${key}=${value}`]),
 		"-v", `${options.worktree}:${options.worktree}`, "-v", `${options.run}:${options.run}`, "-v", `${options.gitDir}:${options.gitDir}`,
 		...indexArgs, ...cache, ...options.extraArgs, "--entrypoint", "sleep", options.image, "infinity",
 	]);
@@ -190,7 +196,7 @@ export async function inside(path: string, cwd: string, roots: readonly string[]
 }
 
 /** What a step's environment is built from: its worktree, and the ticket cell's variables. */
-export type StepTarget = { worktree: string; run: string; cell: Record<string, string>; container: string | null };
+export type StepTarget = { worktree: string; run: string; cell: Record<string, string>; container: string | null; env?: Record<string, string> };
 export type EnvFactory = (step: StepTarget) => ExecutionEnv;
 
 /** SANDBOX=none: this machine's environment without secrets, plus the cell and the code index's
@@ -200,6 +206,7 @@ export const nodeEnvWith = (indexDir: string): EnvFactory => (step) =>
 		cwd: step.worktree,
 		env: {
 			...agentShellEnv(process.env, step.cell),
+			...(step.env ?? {}),
 			INDEX_DIR: indexDir,
 			...(step.cell.FACTORY_TICKET ? { INDEX_SCOPE: indexScope(step.cell.FACTORY_TICKET) } : {}),
 		},
@@ -208,5 +215,5 @@ export const nodeEnvWith = (indexDir: string): EnvFactory => (step) =>
 /** SANDBOX=docker: only the cell's variables go into the container; the image sets the rest. */
 export const dockerEnv: EnvFactory = (step) => {
 	if (step.container === null) throw new Error("SANDBOX=docker, but the ticket has no container");
-	return new DockerExecutionEnv(step.container, { cwd: step.worktree, env: { ...step.cell, IS_SANDBOX: "1" } });
+	return new DockerExecutionEnv(step.container, { cwd: step.worktree, env: { ...step.cell, ...(step.env ?? {}), IS_SANDBOX: "1" } });
 };

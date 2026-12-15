@@ -88,9 +88,19 @@ export function addEvent(ticket: Ticket, event: Pick<TicketEvent, "kind" | "text
 	if (events.length > MAX_EVENTS) events.splice(0, events.length - MAX_EVENTS);
 }
 
+/** A file or image attached to a prompt ticket, saved under RUN_DIR/attachments/. */
+export type TicketAttachment = { name: string; path: string; kind: "image" | "text" | "file"; mime?: string; size: number };
+
+/** Where a ticket came from. Sentry issues, prompt tickets and GitHub issues are recorded; ClickUp has none. */
+export type TicketSource =
+	| { kind: "sentry"; issueId: string; shortId: string; permalink: string }
+	| { kind: "prompt"; requester?: string; clickupId?: string; clickupUrl?: string }
+	| { kind: "github"; repo: string; number: number; url: string; labels?: string[]; assignee?: string | null };
+
 export type TicketState =
 	| "queued" // waiting for a free slot (MAX_PARALLEL)
 	| "running"
+	| "waiting_triage" // triage READY; you accept it before the spec starts
 	| "waiting_approval" // spec posted; you approve on the dashboard or move the ticket to S_APPROVED
 	| "blocked" // failed or needs answers; `blocked` says why
 	| "in_review" // PR open for a human
@@ -113,7 +123,7 @@ export type Ticket = {
 	slot: number | null;
 	specStatus: "READY" | "NEEDS_INPUT" | null;
 	approved: { at: number; note: string } | null;
-	verify: { round: number; ok: boolean; log: string }[];
+	verify: { round: number; ok: boolean; log: string; ms?: number }[];
 	reviews: { round: number; verdict: "PASS" | "FIX"; file: string }[];
 	pr: string | null;
 	/** The draft PRs the factory opened in backend repos (BACKEND_REPOS), by repo name. */
@@ -127,8 +137,12 @@ export type Ticket = {
 	 * from it instead of starting over; `--fresh` starts over.
 	 */
 	resume: JsonObject | null;
-	/** Where the ticket came from, when the factory made it (a Sentry issue). */
-	source: { kind: "sentry"; issueId: string; shortId: string; permalink: string } | null;
+	/** Where the ticket came from: a Sentry issue, a prompt ticket or a GitHub issue. */
+	source: TicketSource | null;
+	/** Files attached to a prompt ticket (local path under RUN_DIR). */
+	attachments?: TicketAttachment[];
+	/** Who asked for a prompt ticket, when known. */
+	requester?: string;
 	/** The approval (its time) whose spec.md and plan.md are attached to the tracker's ticket. */
 	attachedApproval?: number | null;
 	/** The approval (its time) whose note the spec writer and the planner applied. */
@@ -144,14 +158,52 @@ export type Ticket = {
 	autoApprove?: boolean;
 	/** Your model for a role on this ticket (role -> "<provider>/<model>"): first in that role's chain. */
 	models?: Record<string, string>;
-	/** Jev's routing for this ticket: where each chain starts, and what Jev said (null: no Jev). */
-	route?: { start: number; jev: string | null } | null;
+	/** Jev's routing and the router's tier/task decision for this ticket. */
+	route?: { start: number; jev: string | null; tier?: "low" | "medium" | "high"; taskType?: string; reason?: string | null; family?: string | null; consequence?: number | null; complexity?: number | null } | null;
+	/** Ticket type from Jev or triage: bug, feature or chore (drives what phases apply). */
+	type?: "bug" | "feature" | "chore" | null;
+	/** Triage result, when the optional triage phase ran. */
+	triage?: {
+		status: "READY" | "NEEDS_INPUT" | null;
+		type: "bug" | "feature" | "chore" | null;
+		risk?: string | null;
+		accepted?: { at: number; by: string } | null;
+	} | null;
+	/** The scheduled trigger that made this ticket, if any. */
+	trigger?: { name: string; kind?: string; budgetUsd?: number; hash?: string; skipGate?: boolean } | null;
+	/** Per-ticket budget in USD (0 or unset: TICKET_BUDGET_USD default). */
+	budgetUsd?: number;
+	/** Cost/token/time estimate after the spec and plan. */
+	estimate?: { tokensMin: number; tokensMax: number; costMin: number; costMax: number; checkSeconds: number; reason: string; at: number } | null;
+	/** Sub-agent task graph (RUN_DIR/task-graph.json) for complex tickets. */
+	taskGraph?: { tasks: { id: string; title: string; acIds: string[]; files: string[]; dependencies?: string[]; doneCheck?: string; testFiles?: string[]; repos?: string[] }[] } | null;
+	/** Parallel review lenses for the current round. */
+	lensReviews?: { round: number; items: { lens: string; conversationId: number; model: string; done: boolean; error: string | null }[] } | null;
+	/** Accept a READY triage report without waiting for a person (ff run --yes, config). */
+	triageAutoAccept?: boolean;
 	/** The run waits at "Select models" until you confirm the models (the dashboard's switch). */
 	pickModels?: boolean;
 	/** You confirmed the models for this run. */
 	modelsChosen?: boolean;
 	/** What happened, oldest first (at most MAX_EVENTS). Tickets from before events have none. */
 	events: TicketEvent[];
+	/** The planned file/symbol claims of this ticket (RUN_DIR/claims.json). */
+	claims?: { claims: { repo: string; paths: string[]; symbols?: string[] }[] } | null;
+	/** Per-ticket claim policy override (CLAIMS=wait|warn). */
+	claimsMode?: "wait" | "warn" | null;
+	/** Whether the ticket's claims are currently in the active registry. */
+	claimsActive?: boolean;
+	/** The base commit the ticket's worktree was cut from, and the last base checked for revalidation. */
+	baseSha?: string | null;
+	checkedBaseSha?: string | null;
+	/** The latest base-move revalidation result for the board/dashboard. */
+	baseMoved?: { sha: string; stale: boolean; files: string[]; reason: string; at: number } | null;
+	/** Number of intent checks run for base moves. */
+	intentChecks?: number;
+	/** Context7 docs_search queries used by this ticket (capped by CONTEXT7_MAX_QUERIES). */
+	docsQueries?: number;
+	/** The validated machine report of each stage step, by step name (handoffs.ts). */
+	handoffs?: Record<string, JsonObject>;
 	created: number;
 	updated: number;
 };
@@ -179,6 +231,11 @@ export const newTicket = (id: string): Ticket => ({
 	steps: [],
 	resume: null,
 	source: null,
+	type: null,
+	triage: null,
+	trigger: null,
+	attachments: [],
+
 	paused: null,
 	events: [],
 	created: 0,

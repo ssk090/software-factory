@@ -4,6 +4,7 @@ import type { Config } from "./config.ts";
 import { HttpError, requestJson } from "./http.ts";
 
 export type TicketInfo = { id: string; cid: string; title: string; url: string; status: string; description: string };
+export type GithubIssueSummary = { id: string; number: number; repo: string; title: string; url: string; state: string; labels: string[]; assignee: string | null; updated?: number };
 export type SprintTask = {
 	id: string;
 	cid: string;
@@ -32,6 +33,10 @@ export interface Tracker {
 	create(listId: string, name: string, markdown: string, tags: string[]): Promise<{ id: string; url: string }>;
 	/** Attach a file to the ticket (a new attachment each call). */
 	attach(id: string, name: string, content: string): Promise<void>;
+	/** GitHub issues intake list (when GitHub issues are configured). */
+	githubIssues?(mine: boolean): Promise<GithubIssueSummary[]>;
+	/** Close the source GitHub issue when its PR merges (GITHUB_ISSUES_CLOSE_ON_MERGE=1). */
+	closeIssue?(id: string): Promise<void>;
 }
 
 const API = "https://api.clickup.com/api/v2";
