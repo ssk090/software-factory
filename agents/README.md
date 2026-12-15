@@ -13,7 +13,7 @@ conversation when the factory runs again.
 |---|---|---|---|
 | orchestrator | the pipeline task (code, not an LLM) | tracker, agent outputs | ticket status, comments, worktree, push, PR |
 | spec writer | `spec.md` | ticket, comments | `spec.md` (ends with STATUS: READY or NEEDS_INPUT) |
-| planner | `plan.md` | spec | `plan.md` (AC to test to code) |
+| planner | `plan.md` | spec | `plan.md` (AC to test to code), `claims.json` (repos, paths, symbols) |
 | test writer | `test.md` | spec, plan | failing tests committed first, `tests.md` |
 | coder | `code.md` | spec, plan, tests, comments | commits that make the tests pass, or `blocked.md` |
 | docs writer | `docs.md` (optional) | diff, spec | docs commits, `docs.md` |
@@ -23,6 +23,7 @@ conversation when the factory runs again.
 | fixer | `fix.md` | latest review | commits, `fix-notes.md` |
 | coordinator | `coordinate.md` | `failure-N.md` (a failed check, a refused push, a secret the scan found), spec, plan, tests | a fix on the branch, `repair-N.md` (ends with LESSON:), or `blocked.md` |
 | judge | `judge.md` | everything, plus the real diff | `judge.json`: criteria met, hallucinations, score, prompt fixes |
+| intent checker (base moves) | `intent.md` | spec, plan, base diff, merged HEAD | `intent-N.md` (ends with VERDICT: HOLDS or STALE) |
 
 Flow: spec -> planner -> (human gate) -> test writer -> coder -> docs -> runtime (UI change, RUNTIME_CHECK=1) -> sync the base -> PR summary -> draft PR -> review <-> fix -> PR summary again -> judge -> ready. The coordinator runs between phases when a check the factory runs fails. The checks are a refused push, the secret scan, and VERIFY_CMD after the coder's second try. The phase runs again after its repair.
 

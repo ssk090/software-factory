@@ -9,6 +9,7 @@ import type { Models } from "@earendil-works/pi-ai";
 import {
 	type Conversation,
 	type ConversationId,
+	configure,
 	createRegistry,
 	defineDoc,
 	defineExtension,
@@ -23,13 +24,16 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { backendCache, backendsDir, backendTree, removeBackendTree } from "./backends.ts";
 import type { Config } from "./config.ts";
 import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, TicketDoc, TicketIndex } from "./docs.ts";
-import { containerName, dockerEnv, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
-import { cellEnv, git, gitIdentity, removeWorktree, useOriginUrl } from "./git.ts";
+import { ClaimsDoc, isSharedPath, pathConflict, releaseClaims } from "./claims.ts";
+import { containerName, dockerEnv, ensureContainer, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
+import { cellEnv, git, gitIdentity, gitOk, push, removeWorktree, repoLocked, useOriginUrl } from "./git.ts";
 import type { GitHost } from "./github.ts";
-import { chain, type Lanes, modelName, parseModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
-import { learn } from "./lessons.ts";
+import { chain, family, type Lanes, modelName, parseModel, pickModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
+import { indexScope } from "./index/options.ts";
+import { learn, readLessons } from "./lessons.ts";
 import { createPipeline, duration, type PipelineInput, sumUsage } from "./pipeline.ts";
-import { FactoryAgent } from "./roles.ts";
+import { buildPrompt, FactoryAgent, hasRole, STEP_EXTENSIONS } from "./roles.ts";
+import { redact } from "./secrets.ts";
 import { createSentrySync, mergeSync, type SentryApi, ticketFor } from "./sentry.ts";
 import { Throttle, type ThrottleStatus } from "./throttle.ts";
 import { TicketGone, type Tracker } from "./tracker.ts";
@@ -38,11 +42,11 @@ const context = BACKGROUND_CONTEXT;
 export const STEER_PREFIX = "Steer from the person watching this run (follow it; where it conflicts with earlier instructions, it wins):";
 
 /** The background loops this factory runs, so a restart does not start a second one. */
-const Loops = defineDoc<{ sentry: number | null; pickup: number | null }>({
+const Loops = defineDoc<{ sentry: number | null; pickup: number | null; baseWatch: number | null }>({
 	kind: "factory.loops",
 	version: 1,
 	scope: "session",
-	initial: () => ({ sentry: null, pickup: null }),
+	initial: () => ({ sentry: null, pickup: null, baseWatch: null }),
 });
 
 export type HostDeps = {
@@ -151,6 +155,8 @@ export class Factory {
 		if (SentrySync !== null) registry.install(defineExtension({ name: "factory-sentry", tasks: [SentrySync] }));
 		const Pickup = createPickup(config, deps.tracker, log);
 		registry.install(defineExtension({ name: "factory-pickup", tasks: [Pickup] }));
+		const BaseWatch = config.baseWatch ? createBaseWatch(config, log, () => (factory as Factory).revalidateBase()) : null;
+		if (BaseWatch !== null) registry.install(defineExtension({ name: "factory-base-watch", tasks: [BaseWatch] }));
 		const storage = deps.memory ? new MemoryStorage() : await openNodeSqliteStorage(join(config.stateDir, "factory.sqlite"));
 		const harness = await Harness.open(
 			storage,
@@ -184,7 +190,7 @@ export class Factory {
 			}
 			// The factory was off: that time is not the running agents' own time (AGENT_TIMEOUT).
 			await factory.accountForDowntime();
-			await factory.ensureLoops(config.sentry.token !== "" && config.sentry.org !== "" ? SentrySync : null, config.autoPickup ? Pickup : null);
+			await factory.ensureLoops(config.sentry.token !== "" && config.sentry.org !== "" ? SentrySync : null, config.autoPickup ? Pickup : null, BaseWatch);
 			harness.resume(); // every pipeline, step and loop continues where the last process stopped
 			const watched = factory;
 			watched.budgetTimer = setInterval(() => void watched.watchBudget().catch((e) => log(`budget: ${e instanceof Error ? e.message : e}`)), 15_000);
@@ -227,13 +233,14 @@ export class Factory {
 	}
 
 	/** Start the Sentry sync and the pickup loop once; after a restart the stored ones continue. */
-	private async ensureLoops(sentry: ReturnType<typeof createSentrySync> | null, pickup: ReturnType<typeof createPickup> | null) {
+	private async ensureLoops(sentry: ReturnType<typeof createSentrySync> | null, pickup: ReturnType<typeof createPickup> | null, baseWatch: ReturnType<typeof createBaseWatch> | null = null) {
 		await this.root.commit(async (tx) => {
 			const loops = await tx.doc(Loops);
 			const live = async (id: number | null) => id !== null && (await tx.task(id as TaskId))?.state.status !== "terminal";
 			const background = { ownership: { kind: "conversation" }, background: true } as const;
 			if (sentry !== null && !(await live(loops.sentry))) loops.sentry = await tx.createTask(sentry, null, background);
 			if (pickup !== null && !(await live(loops.pickup))) loops.pickup = await tx.createTask(pickup, null, background);
+			if (baseWatch !== null && !(await live(loops.baseWatch))) loops.baseWatch = await tx.createTask(baseWatch, null, background);
 		}, context);
 	}
 
@@ -434,6 +441,7 @@ export class Factory {
 		const name = ticket ? containerName(config, ticket.cid) : null;
 		if (name !== null) await removeContainer(name);
 		await this.root.commit(async (tx) => {
+			releaseClaims(tx, await tx.doc(ClaimsDoc), ticketId);
 			const index = await tx.doc(TicketIndex);
 			index.ids = index.ids.filter((x) => x !== ticketId);
 			if (ticket === undefined) return;
@@ -716,6 +724,244 @@ export class Factory {
 		}
 	}
 
+	/** Per-ticket claim policy override (wait or warn). */
+	async setClaimsMode(ref: string, mode: "wait" | "warn"): Promise<Ticket> {
+		if (mode !== "wait" && mode !== "warn") throw new Error("claims mode must be wait or warn");
+		const ticketId = await this.deps.tracker.resolve(ref);
+		if ((await this.ticket(ticketId)) === undefined) throw new Error(`the factory has not seen ticket ${ref}`);
+		await this.edit(ticketId, (t) => {
+			t.claimsMode = mode;
+			addEvent(t, { kind: "claim", text: `Claim policy set to ${mode}` });
+		});
+		this.wake(ticketId);
+		return (await this.ticket(ticketId))!;
+	}
+
+	/** Active file claims across tickets (for the API and ticket detail). */
+	async claims() {
+		return Object.values((await this.harness.snapshot(ClaimsDoc, context))?.entries ?? {});
+	}
+
+	/** A short container/env pairing for running commands or an agent on a finished ticket worktree. */
+	private async ticketEnv(ticket: Ticket) {
+		const { config } = this.deps;
+		const container = containerName(config, ticket.cid);
+		if (container !== null) {
+			const caches: string[] = [];
+			for (const b of config.backends) {
+				const tree = backendTree(ticket.worktree!, b.name);
+				if (await stat(tree).then(() => true, () => false)) caches.push(backendCache(config.dataDir, b.name));
+			}
+			const backendMounts = caches.length === 0 ? [] : [backendsDir(ticket.worktree!), ...caches].flatMap((dir) => ["-v", `${dir}:${dir}`]);
+			await removeContainer(container);
+			await ensureContainer({
+				name: container, image: config.sandboxImage, worktree: ticket.worktree!, run: ticket.run!,
+				gitDir: await gitOk(config.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+				cacheVolume: config.cacheVolume, extraArgs: [...backendMounts, ...config.sandboxArgs],
+				index: { dir: config.indexDir, scope: indexScope(ticket.cid) },
+			});
+		}
+		const identity = await gitIdentity(config.repo);
+		const cell = cellEnv({ cid: ticket.cid, slot: ticket.slot ?? 0, hooksDir: join(ticket.run!, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity });
+		const envFor = this.deps.envFor ?? (config.sandbox === "docker" ? dockerEnv : nodeEnvWith(config.indexDir));
+		return { env: envFor({ worktree: ticket.worktree!, run: ticket.run!, cell, container }), container };
+	}
+
+	/** Run one verifier command in the ticket's environment, output in RUN_DIR/<logName>. */
+	private async execTicket(ticket: Ticket, command: string, logName: string): Promise<{ code: number; tail: string }> {
+		const { env, container } = await this.ticketEnv(ticket);
+		try {
+			const file = join(ticket.run!, logName);
+			await writeFile(file, "");
+			let pending = Promise.resolve();
+			const result = await env.exec(command, {
+				cwd: ticket.worktree!,
+				timeout: Math.max(1, Math.round(this.deps.config.agentTimeoutMs / 1000)),
+				onOutput: (text) => {
+					pending = pending.then(() => import("node:fs/promises").then((fs) => fs.appendFile(file, text)));
+				},
+			}, context);
+			await pending;
+			if (!result.ok) {
+				const tail = `[factory] ${result.error.code}: ${result.error.message}`;
+				await writeFile(file, `${tail}\n`);
+				return { code: 124, tail };
+			}
+			const text = await readFile(file, "utf8").catch(() => "");
+			return { code: result.value.exitCode, tail: text.split("\n").slice(-80).join("\n") };
+		} finally {
+			if (container !== null) await removeContainer(container);
+		}
+	}
+
+	/** Run a read-only agent (intent or runtime) on a ticket in its worktree; returns the agent failure or null. */
+	private async runTicketAgent(ticket: Ticket, role: "intent" | "runtime", round: number, extra: string): Promise<string | null> {
+		const { config } = this.deps;
+		const coder = ticket.steps.findLast((s) => s.role === "code" && s.status === "done");
+		const avoid = coder === undefined ? null : family(parseModel(coder.model)!);
+		const picked = await pickModel({ lanes: this.deps.lanes, models: this.deps.models, role, attempt: 1, avoidFamily: avoid, skip: () => null });
+		const model = picked.model ?? (avoid === null ? null : (await pickModel({ lanes: this.deps.lanes, models: this.deps.models, role, attempt: 1, avoidFamily: null, skip: () => null })).model);
+		if (model === null) return `no model left for the ${role} agent`;
+		const built = await buildPrompt({
+			here: config.here, role, round, cid: ticket.cid, branch: ticket.branch!, base: config.base, run: ticket.run!, worktree: ticket.worktree!,
+			pr: ticket.pr, verifyCmd: config.verifyCmd, portBase: config.cellPortStart + (ticket.slot ?? 0) * config.cellPortSpan,
+			portSpan: config.cellPortSpan, repoSkillDirs: config.repoSkillDirs, skillsPath: config.skillsPath,
+			lessons: await readLessons(config.stateDir, role), index: config.indexAuto, log: (line) => this.deps.log?.(`${ticket.cid} ${line}`),
+		});
+		const prompt = `${built.prompt}${extra}`;
+		const name = `${role}-${round}-revalidate`;
+		const conversationId = await this.root.commit(async (tx) => {
+			const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+			await configure(tx, conversation.id, { model, cwd: ticket.worktree!, extensions: STEP_EXTENSIONS, tools: null, modelTools: null });
+			Object.assign(await tx.doc(StepDoc, conversation.id), { ticketId: ticket.id, name, role, worktree: ticket.worktree!, run: ticket.run!, slot: ticket.slot ?? 0 });
+			return conversation.id;
+		}, context);
+		const handle = await this.harness.conversation(conversationId as ConversationId, context);
+		if (handle === undefined) return "the agent conversation is gone";
+		const submission = await handle.submit({ type: "input", content: prompt, requestId: `${name}:${ticket.checkedBaseSha ?? ""}` }, context);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), config.agentTimeoutMs)));
+		const settled = await Promise.race([submission.wait(context), timeout]).finally(() => clearTimeout(timer));
+		if (settled === "timeout") {
+			await handle.abort(context).catch(() => undefined);
+			return `timed out after ${Math.round(config.agentTimeoutMs / 1000)}s`;
+		}
+		return settled.status === "done" ? null : (settled.reason ?? "failed");
+	}
+
+	/**
+	 * Revalidate open tickets after origin/<BASE> moves: only tickets whose claims, branch diff or
+	 * spec/plan mention a changed file (or any ticket when a manifest/lockfile changed) are merged,
+	 * verified and checked by the intent agent. HOLDS updates checkedBaseSha and pushes quietly;
+	 * STALE or a failed check blocks the ticket with a dashboard notice and no push. BASE itself is
+	 * never changed and nothing is force-pushed.
+	 */
+	async revalidateBase(): Promise<{ baseSha: string | null; changed: number; checked: string[]; stale: string[]; skipped: string[] }> {
+		const { config } = this.deps;
+		const log = (line: string) => this.deps.log?.(line);
+		const out = { baseSha: null as string | null, changed: 0, checked: [] as string[], stale: [] as string[], skipped: [] as string[] };
+		const fetched = await repoLocked(() => git(config.repo, "fetch", "-q", "origin", config.base));
+		if (fetched.code !== 0) {
+			log(`base revalidation: git fetch origin ${config.base}: ${fetched.stderr.trim().slice(0, 200)}`);
+			return out;
+		}
+		const baseSha = (await git(config.repo, "rev-parse", "--verify", `refs/remotes/origin/${config.base}`)).stdout.trim();
+		if (baseSha === "") return out;
+		out.baseSha = baseSha;
+		const tickets = await this.tickets();
+		const affected: Ticket[] = [];
+		for (const ticket of tickets) {
+			if (ticket.worktree === null || ticket.run === null || !ticket.checkedBaseSha || ticket.checkedBaseSha === baseSha) continue;
+			if (ticket.state === "stopped" || ticket.state === "blocked") continue;
+			if (!(await stat(ticket.worktree).then(() => true, () => false))) continue;
+			const diff = await git(ticket.worktree, "diff", "--name-only", `${ticket.checkedBaseSha}..refs/remotes/origin/${config.base}`);
+			let changed = diff.code === 0 ? diff.stdout.split("\n").filter(Boolean) : [];
+			if (diff.code !== 0) {
+				const fallback = await git(config.repo, "diff", "--name-only", `${baseSha}~1..${baseSha}`);
+				changed = fallback.code === 0 ? fallback.stdout.split("\n").filter(Boolean) : ["*"];
+			}
+			if (changed.length === 0) {
+				await this.edit(ticket.id, (t) => { t.checkedBaseSha = baseSha; });
+				continue;
+			}
+			const claims = ticket.claims?.claims ?? [];
+			const branchFiles = ticket.baseSha ? (await git(ticket.worktree, "diff", "--name-only", `${ticket.baseSha}...HEAD`)).stdout.split("\n").filter(Boolean) : [];
+			const files = [...claims.flatMap((c) => c.paths), ...branchFiles];
+			const specPlan = `${await readFile(join(ticket.run, "spec.md"), "utf8").catch(() => "")}\n${await readFile(join(ticket.run, "plan.md"), "utf8").catch(() => "")}`;
+			const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const hit = changed.some((file) => {
+				if (file === "*" || isSharedPath(file)) return true;
+				if (files.some((claimed) => pathConflict(file, claimed))) return true;
+				const base = file.split("/").at(-1) ?? file;
+				const stem = base.replace(/\.[^.]+$/, "");
+				return (base.length >= 4 && new RegExp(`(^|[^A-Za-z0-9_])${escapeRe(base)}([^A-Za-z0-9_]|$)`).test(specPlan))
+					|| (stem.length >= 4 && new RegExp(`(^|[^A-Za-z0-9_])${escapeRe(stem)}([^A-Za-z0-9_]|$)`).test(specPlan));
+			});
+			if (!hit) {
+				await this.edit(ticket.id, (t) => { t.checkedBaseSha = baseSha; });
+				continue;
+			}
+			const live = ticket.taskId !== null && (await this.harness.getTask(ticket.taskId as TaskId, context))?.state.status !== "terminal";
+			if (live) {
+				out.skipped.push(ticket.id);
+				continue;
+			}
+			affected.push(ticket);
+		}
+		out.changed = affected.length;
+		for (const ticket of affected.slice(0, config.baseRevalidateMax)) {
+			const stale = await this.revalidateTicket(ticket, baseSha);
+			if (stale === null) out.checked.push(ticket.id);
+			else out.stale.push(ticket.id);
+		}
+		if (affected.length > config.baseRevalidateMax) log(`base revalidation: ${affected.length - config.baseRevalidateMax} ticket(s) over BASE_REVALIDATE_MAX=${config.baseRevalidateMax} wait for the next pass`);
+		return out;
+	}
+
+	/** One ticket's base-move revalidation; returns null on HOLDS, or the stale reason string. */
+	private async revalidateTicket(ticket: Ticket, baseSha: string): Promise<string | null> {
+		const { config } = this.deps;
+		const intentN = (ticket.intentChecks ?? 0) + 1;
+		const fromSha = ticket.checkedBaseSha ?? ticket.baseSha ?? baseSha;
+		const changed = (await git(ticket.worktree!, "diff", "--name-only", `${fromSha}..${baseSha}`)).stdout.split("\n").filter(Boolean);
+		const block = async (reason: string) => {
+			const text = `base moved to ${baseSha.slice(0, 7)}: ${reason}; merge origin/${config.base} into ${ticket.branch} and fix, then Run again`;
+			const cleanReason = redact(text).text;
+			await this.edit(ticket.id, (t) => {
+				t.state = "blocked";
+				t.blocked = cleanReason;
+				t.intentChecks = intentN;
+				t.baseMoved = { sha: baseSha, stale: true, files: changed.slice(0, 50), reason: redact(reason).text, at: Date.now() };
+				addEvent(t, { kind: "base", level: "error", text: cleanReason });
+			});
+			if (ticket.pr !== null && ticket.worktree !== null) {
+				await this.deps.gitHost.comment(ticket.worktree, ticket.pr, cleanReason).catch(() => undefined);
+			}
+			this.deps.log?.(`${ticket.cid} base moved to ${baseSha.slice(0, 7)}: ${reason}`);
+			return reason;
+		};
+		const merged = await git(ticket.worktree!, "merge", "--no-edit", `refs/remotes/origin/${config.base}`);
+		if (merged.code !== 0) {
+			const conflicts = (await gitOk(ticket.worktree!, "status", "--porcelain")).split("\n").filter((l) => /^(?:UU|AA|DD|AU|UA|DU|UD)/.test(l)).map((l) => l.slice(3).trim());
+			await git(ticket.worktree!, "merge", "--abort");
+			return await block(`origin/${config.base} conflicts with ${ticket.branch}: ${conflicts.join(", ") || "unknown files"}`);
+		}
+		if (config.verifyCmd) {
+			const verified = await this.execTicket(ticket, config.verifyCmd, `verify-base-${baseSha.slice(0, 7)}.log`);
+			if (verified.code !== 0) {
+				await this.edit(ticket.id, (t) => addEvent(t, { kind: "verify", level: "error", text: `VERIFY_CMD fails after base move to ${baseSha.slice(0, 7)} (verify-base-${baseSha.slice(0, 7)}.log)` }));
+				return await block(`VERIFY_CMD failed after merging the base (exit ${verified.code}, verify-base-${baseSha.slice(0, 7)}.log): ${verified.tail.split("\n").slice(-3).join(" ").slice(0, 200)}`);
+			}
+		}
+		if (config.runtimeCheck && changed.some((f) => /\.(?:tsx|jsx|css|scss|html)$/i.test(f)) && (await hasRole(config.here, "runtime"))) {
+			const failed = await this.runTicketAgent(ticket, "runtime", intentN, `\n\nBase move re-check: origin/${config.base} moved to ${baseSha}. Changed files: ${changed.join(", ") || "(none listed)"}. Re-check the UI behavior affected by this merge and write RUN_DIR/runtime.md with VERDICT: PASS or FAIL.`);
+			const check = await readFile(join(ticket.run!, "runtime.md"), "utf8").catch(() => "");
+			if (failed !== null || /^VERDICT: FAIL$/m.test(check) || !/^VERDICT: PASS$/m.test(check)) {
+				return await block(`browser check after base move did not pass${failed ? ` (${failed})` : ""} (runtime.md)`);
+			}
+		}
+		if (await hasRole(config.here, "intent")) {
+			const failed = await this.runTicketAgent(ticket, "intent", intentN, `\n\nBase move details: origin/${config.base} moved from ${fromSha.slice(0, 12)} to ${baseSha.slice(0, 12)}. Changed files: ${changed.join(", ") || "(none listed)"}. Read RUN_DIR/spec.md and RUN_DIR/plan.md, run \`git diff ${fromSha}..${baseSha}\` and inspect the merged HEAD, then write RUN_DIR/intent-${intentN}.md with a short reason and the last line exactly VERDICT: HOLDS or VERDICT: STALE.`);
+			const verdictText = await readFile(join(ticket.run!, `intent-${intentN}.md`), "utf8").catch(() => "");
+			const verdict = /^VERDICT: (HOLDS|STALE)\s*$/mi.exec(verdictText)?.[1]?.toUpperCase() ?? null;
+			if (failed !== null || verdict === null) return await block(`intent check failed${failed ? ` (${failed})` : ""} (intent-${intentN}.md)`);
+			if (verdict === "STALE") return await block(`intent STALE after base move (intent-${intentN}.md): the spec's assumptions may no longer hold`);
+		}
+		try {
+			await push(ticket.worktree!, ticket.branch!);
+		} catch (error) {
+			return await block(`git push origin ${ticket.branch}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		const intentAvailable = await hasRole(config.here, "intent");
+		await this.edit(ticket.id, (t) => {
+			t.checkedBaseSha = baseSha;
+			t.intentChecks = intentN;
+			t.baseMoved = null;
+			addEvent(t, { kind: "base", text: `Base moved to ${baseSha.slice(0, 7)} (${changed.length} changed file(s)): merged and verified${intentAvailable ? `, intent HOLDS (intent-${intentN}.md)` : ""}` });
+		});
+		return null;
+	}
+
 	/**
 	 * Free disk: a worktree is removed when its PR is merged or closed (a merged PR's local branch
 	 * goes too), or when its ticket has been idle for `days`. Running tickets are never touched.
@@ -787,6 +1033,32 @@ function createPickup(config: Config, tracker: Tracker, log: (line: string) => v
 				});
 				if (runtime.signal.aborted) return;
 				await runtime.commit(() => ({ status: "running", checkpoint: { phase: "poll", n: task.state.checkpoint.n } }), ctx);
+			},
+		},
+		abort: (_task, runtime, ctx) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx),
+	});
+}
+
+/** Durable base watcher: wakes once per BASE_WATCH_INTERVAL and revalidates open tickets when BASE moved. */
+function createBaseWatch(config: Config, log: (line: string) => void, tick: () => Promise<unknown>) {
+	return defineTask<null, { phase: "wait"; until: number; n: number } | { phase: "poll"; n: number }, null>({
+		name: "factory.base-watch",
+		version: 1,
+		initial: () => ({ phase: "wait", until: Date.now() + config.baseWatchSeconds * 1000, n: 0 }),
+		phases: {
+			wait: async (task, runtime, ctx) => {
+				await new Promise<void>((resolve) => {
+					const timer = setTimeout(resolve, Math.max(0, task.state.checkpoint.until - Date.now()));
+					runtime.signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+				});
+				if (runtime.signal.aborted) return;
+				await runtime.commit(() => ({ status: "running", checkpoint: { phase: "poll", n: task.state.checkpoint.n } }), ctx);
+			},
+			poll: async (task, runtime, ctx) => {
+				const error = await tick().then(() => null, (e) => (e instanceof Error ? e.message : String(e)));
+				if (error !== null) log(`base watch: ${error}`);
+				const until = Date.now() + config.baseWatchSeconds * 1000;
+				await runtime.commit(() => ({ status: "running", checkpoint: { phase: "wait", until, n: task.state.checkpoint.n + 1 } }), ctx);
 			},
 		},
 		abort: (_task, runtime, ctx) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx),

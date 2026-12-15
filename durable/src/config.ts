@@ -49,6 +49,13 @@ export type Config = {
 	/** A judge score below this keeps the PR a draft (JUDGE_MIN_SCORE, 0: no score gate). */
 	readonly judgeMinScore: number;
 	readonly maxParallel: number;
+	/** Cross-ticket file claims policy: wait (default) or warn. */
+	readonly claimsMode: "wait" | "warn";
+	/** Watch origin/BASE for new commits and revalidate open tickets. */
+	readonly baseWatch: boolean;
+	readonly baseWatchSeconds: number;
+	/** Most tickets revalidated in one base move. */
+	readonly baseRevalidateMax: number;
 	readonly slots: number;
 	readonly cellPortStart: number;
 	readonly cellPortSpan: number;
@@ -178,6 +185,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		maxReviewRounds: Math.max(1, num(env.MAX_REVIEW_ROUNDS, 2, "MAX_REVIEW_ROUNDS")),
 		judgeMinScore: num(env.JUDGE_MIN_SCORE, 3, "JUDGE_MIN_SCORE"),
 		maxParallel: Math.max(1, num(env.MAX_PARALLEL, 1, "MAX_PARALLEL")),
+		claimsMode: (() => {
+			const mode = (env.CLAIMS ?? "wait").trim().toLowerCase();
+			if (mode !== "wait" && mode !== "warn") throw new Error(`CLAIMS must be wait or warn, got ${mode}`);
+			return mode as "wait" | "warn";
+		})(),
+		baseWatch: flag(env.BASE_WATCH, true),
+		baseWatchSeconds: Math.max(1, num(env.BASE_WATCH_INTERVAL, 900, "BASE_WATCH_INTERVAL")),
+		baseRevalidateMax: Math.max(1, Math.floor(num(env.BASE_REVALIDATE_MAX, 5, "BASE_REVALIDATE_MAX"))),
 		slots: Math.max(1, num(env.SLOTS, 8, "SLOTS")),
 		cellPortStart: num(env.CELL_PORT_START, 20000, "CELL_PORT_START"),
 		cellPortSpan: Math.max(1, num(env.CELL_PORT_SPAN, 100, "CELL_PORT_SPAN")),

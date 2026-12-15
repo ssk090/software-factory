@@ -17,6 +17,9 @@ Do this:
    - How to run the tests (the exact command), on its own line as `TEST_CMD: <command>`. The factory runs it after the test writer and needs it to fail then.
    - A "Diagram" section with one Mermaid flowchart in a ```mermaid code block: each acceptance criterion, the test that proves it, and the files that change, in the order of the work. At most 15 nodes.
    Write it in Simplified Technical English (the rules follow below).
-3. Use the smallest complete change. No new dependencies. No extra scope.
+3. Write RUN_DIR/claims.json next to plan.md, valid JSON object only:
+   `{"claims": [{"repo": "<repo name from the Repos line>", "paths": ["src/file.ts", "src/dir/", "src/**/*.ts"], "symbols": ["optionalName"]}]}`
+   Name every repository the work changes (REPO and each backend repo) and every path, directory or glob it will write; symbols are optional. Shared manifests and lockfiles are ignored by the factory. The factory checks overlaps with other active tickets before coding and when the coder changes files outside the plan, so keep the claim complete but no wider than the change.
+4. Use the smallest complete change. No new dependencies. No extra scope.
 
 Reply with one short line when done.

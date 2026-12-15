@@ -107,6 +107,7 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.banner` | Alert (warning) | the budget is spent; above everything on the page |
 | `.notice` | Alert (warning), inline | the ticket is paused, why, and what happens next |
 | `.chip.sm` | Badge, small | inside dense rows (steps, log levels) |
+| ticket detail claims | muted text + Alert | claimed paths/symbols, overlaps with other active tickets and the `baseMoved` notice when a base move made the ticket stale |
 
 ### Status vocabulary
 | Ticket state | Badge | Text |

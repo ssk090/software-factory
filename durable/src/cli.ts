@@ -31,6 +31,8 @@ const USAGE = `usage: ff <command>
   run <ticket> [--fresh] [--gate] [--build]
                              the whole pipeline without the spec gate (--gate: with it; --build: from an approved spec)
   approve <ticket> [note]    approve a spec; the note goes to the coder
+  claims <ticket> [wait|warn]
+                             set this ticket's file-claim overlap policy (default from CLAIMS)
   steer <ticket> <message>   a message into the ticket's running agent step
   stop <ticket>              stop a ticket's pipeline (worktree and branch stay)
   pause <ticket>             pause a running ticket: it holds before its next phase and model request
@@ -339,6 +341,12 @@ async function main() {
 			if (!text.trim()) fail("usage: ff steer <ticket> <message>");
 			const r = await call<{ step: string }>(config, `/api/tickets/${encodeURIComponent(ref)}/steer`, { text });
 			return console.log(`sent to ${r.step}`);
+		}
+		case "claims": {
+			const ref = ticketArg(args);
+			const mode = (args.find((a) => a === "wait" || a === "warn") ?? config.claimsMode) as "wait" | "warn";
+			const t = await call<Ticket>(config, `/api/tickets/${encodeURIComponent(ref)}/claims`, { mode });
+			return console.log(`claims policy for ${t.cid}: ${mode}`);
 		}
 		case "stop": {
 			const ref = ticketArg(args);
