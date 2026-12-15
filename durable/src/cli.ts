@@ -11,6 +11,8 @@ import { type Config, loadConfig } from "./config.ts";
 import type { Ticket } from "./docs.ts";
 import { git, run, useOriginUrl } from "./git.ts";
 import { GitHubCli } from "./github.ts";
+import { context7Doctor } from "./context7.ts";
+import { egressDoctor } from "./egress.ts";
 import { Factory, type HostDeps, type Scoreboard } from "./host.ts";
 import { knowledgeCommand, knowledgeDoctor, listDocuments } from "./knowledge.ts";
 import { mcpDoctor } from "./mcp.ts";
@@ -282,6 +284,8 @@ async function doctor(config: Config) {
 		(await run("docker", ["info"])).code === 0 ? ok("docker") : no("Docker is not running (or set SANDBOX=none)");
 		(await run("docker", ["image", "inspect", config.sandboxImage])).code === 0 ? ok(`sandbox image ${config.sandboxImage}`) : no(`no image ${config.sandboxImage}: docker build -t ${config.sandboxImage} .`);
 	} else warn("SANDBOX=none: agents' commands run unconfined on this machine");
+	const egress = egressDoctor(config);
+	egress.ok ? ok(egress.text) : warn(egress.text);
 	const lanes = await loadLanes(process.env.LANES_FILE || join(config.here, "durable", "lanes.json"));
 	const models = builtinModels();
 	let coder: string | null = null;
@@ -317,6 +321,8 @@ async function doctor(config: Config) {
 	const kb = knowledgeDoctor(config, (await listDocuments(config.indexDir)).length);
 	kb.ok ? ok(kb.text) : warn(kb.text);
 	for (const line of mcpDoctor(config)) line.ok ? ok(line.text) : warn(line.text);
+	const docs = context7Doctor(config);
+	docs.ok ? ok(docs.text) : warn(docs.text);
 	const file = process.env.FACTORY_CONFIG || join(config.here, "config.env");
 	const mode = await stat(file).then((s) => s.mode & 0o077, () => 0);
 	if (mode !== 0) warn(`${file} holds secrets but others can read it (chmod 600)`);
