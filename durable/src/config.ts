@@ -4,9 +4,12 @@ import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type BackendRepo, parseBackends } from "./backends.ts";
+import { loadLifecycle, phaseDef, type Lifecycle } from "./lifecycle.ts";
 import { type EgressConfig, parseEgressConfig } from "./egress.ts";
 import { loadMcpConfig, type McpConfig } from "./mcp.ts";
+
 import { type CatalogRepo, loadRepoCatalog } from "./repos.ts";
+import { loadTriggers, type TriggersConfig } from "./triggers.ts";
 
 export type Statuses = {
 	readonly todo: string;
@@ -43,6 +46,14 @@ export type Config = {
 	readonly graphContext: boolean;
 	/** CODE_REVIEW_GRAPH_CMD: the code-review-graph executable (default: on PATH). */
 	readonly graphCommand: string;
+	/** Lifecycle definition: phases, autonomy conditions, outcomes and event rules. */
+	readonly lifecycle: Lifecycle;
+	/** Scheduled triggers (TRIGGERS_FILE). */
+	readonly triggers: TriggersConfig;
+	/** Optional triage phase before spec (TRIAGE=1 or enabled in the lifecycle definition). */
+	readonly triage: boolean;
+	/** Auto-accept a READY triage report without waiting for a person. */
+	readonly triageAutoAccept: boolean;
 	/** CONTEXT7=1: agents may call the host-side docs_search tool for current library docs. */
 	readonly context7: boolean;
 	/** CONTEXT7_API_KEY: stays on the factory host, never in a sandbox. */
@@ -51,6 +62,7 @@ export type Config = {
 	readonly context7MaxQueries: number;
 	/** Context7 Search endpoint (CONTEXT7_URL, tests point it at a fake server). */
 	readonly context7Url: string;
+
 	readonly backendBase: string;
 	/** Run in each changed backend repo before its push (empty: none). */
 	readonly backendVerifyCmd: string;
@@ -178,12 +190,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 	const egress = parseEgressConfig(env, sandbox);
 	const reposDir = resolve(env.REPOS_DIR || join(home, "Documents/work"));
 	const reposFile = (env.REPOS_FILE ?? "").trim();
+	const lifecycle = loadLifecycle(env.LIFECYCLE_FILE, here);
+	const triggers = loadTriggers(env);
 	const context7Url = (env.CONTEXT7_URL || "https://context7.com/api/v3/search").trim();
 	try {
 		new URL(context7Url);
 	} catch {
 		throw new Error(`CONTEXT7_URL=${context7Url} is not a URL`);
 	}
+
 	const repos = reposFile === "" ? [] : loadRepoCatalog(resolve(here, reposFile), reposDir);
 	const githubRepo = (env.GITHUB_ISSUES_REPO || env.GH_REPO || "").trim() || originGithubRepo(repo);
 	if (githubRepo !== "" && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(githubRepo)) throw new Error(`GITHUB_ISSUES_REPO=${githubRepo} must be owner/name`);
@@ -218,10 +233,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		reposFile: reposFile === "" ? "" : resolve(here, reposFile),
 		graphContext: flag(env.GRAPH_CONTEXT, false),
 		graphCommand: (env.CODE_REVIEW_GRAPH_CMD || "code-review-graph").trim(),
+		lifecycle,
+		triggers,
+		triage: flag(env.TRIAGE, false) || phaseDef(lifecycle, "triage")?.enabled === true,
+		triageAutoAccept: flag(env.TRIAGE_AUTO_ACCEPT, false),
 		context7: flag(env.CONTEXT7, false),
 		context7Key: env.CONTEXT7_API_KEY ?? "",
 		context7MaxQueries: Math.max(0, Math.floor(num(env.CONTEXT7_MAX_QUERIES, 5, "CONTEXT7_MAX_QUERIES"))),
 		context7Url,
+
 		backendBase: env.BACKEND_BASE || "develop",
 		backendVerifyCmd: env.BACKEND_VERIFY_CMD ?? "",
 		statuses: {

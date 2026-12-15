@@ -154,7 +154,7 @@ export class FakeGitHost implements GitHost {
 
 export const lanes: Lanes = {
 	lanes: { spec: ["faux/faux-1"], code: ["faux/faux-1"], review: ["faux/other-1"], judge: ["faux/other-1"] },
-	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review" },
+	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review", triage: "review" },
 };
 
 const text = (message: Message | undefined) =>
@@ -199,6 +199,11 @@ export type Behaviour = {
 
 	/** Raw content of judge.json (a test of the judge's parser). */
 	judgeRaw?: string;
+
+	/** The triage agent's status (NEEDS_INPUT adds a blocking question). */
+	triageStatus?: "READY" | "NEEDS_INPUT";
+	/** The triage agent's reported type (default feature). */
+	triageType?: "bug" | "feature" | "chore";
 	/** Call the docs_search tool before the role's normal action (spec writer unless role is set). */
 	docsSearch?: { query: string; library?: string; language?: string; version?: string; role?: "spec" | "plan" | "test" | "code" | "docs" | "review" | "fix"; times?: number };
 	/** Write a broken sidecar report for this role (after the factory's retry it writes a valid one). */
@@ -207,6 +212,7 @@ export type Behaviour = {
 	badHandoffStubborn?: boolean;
 	/** Old runs: no sidecar for roles that had only Markdown reports (code and fix still write theirs). */
 	legacyReports?: boolean;
+
 };
 
 /**
@@ -287,6 +293,11 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			if (role !== null && needsSidecar(role)) return write(`${run}/${role}-report.json`, reportFor(role));
 		}
 		if (acted) return done(`Done (${messages.filter((m) => m.role === "toolResult").length} tool results).`);
+		if (prompt.includes("# Agent: triage")) {
+			const status = behaviour.triageStatus ?? "READY";
+			const type = behaviour.triageType ?? "feature";
+			return write(`${run}/triage.md`, `${status === "NEEDS_INPUT" ? "Which flow should win?" : "Add the requested behaviour."}\nType: ${type}\nRisk: low\nAreas: file.txt\nQuestions: ${status === "NEEDS_INPUT" ? "Which flow should win?" : "none"}\nSize: small\nSTATUS: ${status}\n`);
+		}
 		if (prompt.includes("# Agent: spec writer")) {
 			if (acted && needsSidecar("spec")) return write(`${run}/spec-report.json`, reportFor("spec"));
 			return write(`${run}/spec.md`, behaviour.badSpec ? "We are leveraging a robust approach in order to facilitate it.\nSTATUS: READY\n" : "AC-1: it works\nSTATUS: READY\n");

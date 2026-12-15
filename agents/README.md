@@ -12,11 +12,13 @@ conversation when the factory runs again.
 | Agent | File | Reads | Writes |
 |---|---|---|---|
 | orchestrator | the pipeline task (code, not an LLM) | tracker, agent outputs | ticket status, comments, worktree, push, PR |
+| triage agent (optional, `TRIAGE=1`) | `triage.md` | ticket, comments, code | `triage.md` (type, risk, areas, questions; ends with STATUS: READY or NEEDS_INPUT) |
 | spec writer | `spec.md` | ticket, comments | `spec.md` (ends with STATUS: READY or NEEDS_INPUT), `spec-report.json` |
 | planner | `plan.md` | spec | `plan.md` (AC to test to code), `plan-report.json` |
 | test writer | `test.md` | spec, plan | failing tests committed first, `tests.md`, `test-report.json` |
 | coder | `code.md` | spec, plan, tests, comments | commits that make the tests pass, or `blocked.md`; `code-report.json` |
 | docs writer | `docs.md` (optional) | diff, spec | docs commits, `docs.md`, `docs-report.json` |
+
 | PR summary writer | `pr-summary.md` | commits, diff, spec, reviews | `pr-title.txt`, `pr-body.md` |
 | code reviewer | `review.md` | diff, spec, earlier reviews | `review-N.md` (ends with VERDICT: PASS or FIX), `review-N.comments.json`, `review-report.json` |
 | runtime checker | `runtime.md` | diff, spec, plan | `runtime.md` (ends with VERDICT: PASS or FAIL). Only with RUNTIME_CHECK=1 and a UI change |

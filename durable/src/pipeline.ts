@@ -43,6 +43,7 @@ import { branchName, cellEnv, currentBranch, type GitIdentity, freezeTests, git,
 import { writeIndexCatalog } from "./index/catalog.ts";
 import { indexScope, loadIndexOptions } from "./index/options.ts";
 import { scheduleIndexUpdate } from "./index/sync.ts";
+import { phaseLabel } from "./lifecycle.ts";
 import { learn, learnedVerify, learnVerify, readLessons } from "./lessons.ts";
 import { handoffFile, handoffSummary, type Handoff, type HandoffRole, validateHandoff, validateHandoffValue } from "./handoffs.ts";
 import { formatUnneeded, keptOnPurpose, notInPlan, unneededFiles } from "./scope.ts";
@@ -81,7 +82,7 @@ export type PipelineInput = {
 
 type Step = { role: string; round: number; attempt: number; conversationId: number; model: string; started: number };
 type Phase =
-	| "start" | "admit" | "fetch" | "models" | "worktree" | "spec" | "plan" | "post-spec" | "gate" | "setup" | "verify-base"
+	| "start" | "admit" | "fetch" | "models" | "worktree" | "triage" | "spec" | "plan" | "post-spec" | "gate" | "setup" | "verify-base"
 	| "test" | "code" | "verify-code" | "docs" | "runtime" | "sync-base" | "pr-summary" | "pr" | "review" | "fix" | "push-fix" | "pr-summary-2" | "judge" | "report";
 export type Checkpoint = {
 	phase: Phase;
@@ -115,6 +116,7 @@ export const PHASES: readonly { phase: Phase; label: string }[] = [
 	{ phase: "fetch", label: "Fetch the ticket" },
 	{ phase: "models", label: "Select models" },
 	{ phase: "worktree", label: "Prepare the worktree" },
+	{ phase: "triage", label: "Triage" },
 	{ phase: "spec", label: "Write the spec" },
 	{ phase: "plan", label: "Plan" },
 	{ phase: "post-spec", label: "Post the spec" },
@@ -224,11 +226,13 @@ const sleep = (ms: number, signal: AbortSignal) =>
 
 /** Files a step writes, cleared before the step starts (never when it continues after a restart). */
 const OUTPUTS: Record<string, (round: number) => string[]> = {
+	triage: () => ["triage.md"],
 	spec: () => ["spec.md", "spec-report.json"],
 	plan: () => ["plan.md", "plan-report.json"],
 	test: () => ["test-report.json"],
 	code: () => ["blocked.md", "code-report.json"],
 	docs: () => ["docs-report.json"],
+
 	"pr-summary": () => ["pr-title.txt", "pr-body.md"],
 	review: (round) => [`review-${round}.md`, `review-${round}.comments.json`, "review-report.json"],
 	fix: () => ["fix-report.json"],
@@ -239,7 +243,7 @@ const OUTPUTS: Record<string, (round: number) => string[]> = {
 const SETUP_PHASES = new Set<Phase>(["start", "admit", "fetch", "models", "worktree"]);
 /** Everything a fresh run removes from the run folder. */
 const RUN_OUTPUTS = [
-	"spec.md", "plan.md", "tests.md", "test-changes.md", "blocked.md", "docs.md", "fix-notes.md", "pr-title.txt",
+	"triage.md", "spec.md", "plan.md", "tests.md", "test-changes.md", "blocked.md", "docs.md", "fix-notes.md", "pr-title.txt",
 	"pr-body.md", "judge.json", "judge.txt", "verify-failed.md", "guard.log", "runtime.md", "test-red.log",
 	"spec-report.json", "plan-report.json", "test-report.json", "code-report.json", "docs-report.json", "review-report.json", "fix-report.json",
 ];
@@ -270,6 +274,7 @@ function judgeReport(raw: unknown): JudgeReport | null {
 
 export function createPipeline(deps: PipelineDeps) {
 	const { config, tracker, gitHost, lanes, models } = deps;
+	const label = (phase: string) => phaseLabel(config.lifecycle, phase);
 	const stepExtensions = [...STEP_EXTENSIONS, createContext7Extension(config, deps.log)];
 	const gatePollMs = deps.gatePollMs ?? 5000;
 	// A waiting phase (the gate, a pause, the queue) sleeps until its next poll or until it is woken:
@@ -1130,9 +1135,14 @@ export function createPipeline(deps: PipelineDeps) {
 				const planned = await plannedModels({ lanes, models, overrides: ticket.models, start });
 				const list = planned.map((p) => `${p.role} ${p.model ?? "none"}${p.source === "you" ? " (yours)" : ""}`).join(", ");
 				const jev = answers === null ? null : describe(answers);
+				const family = typeof answers?.family?.choice === "string" ? answers.family.choice : null;
+				const consequence = typeof answers?.consequence?.noul === "number" ? answers.consequence.noul : null;
+				const complexity = typeof answers?.complexity?.score === "number" ? answers.complexity.score : null;
+				const kind = family === "debug" ? "bug" : family === "chore" ? "chore" : family === "plan" || family === "implement" ? "feature" : null;
 				await runtime.commit(async (tx) => {
 					await editTicket(tx, ticket.id, (t) => {
-						t.route = { start, jev };
+						t.route = { start, jev, family, consequence, complexity };
+						if (kind !== null) t.type = kind;
 						addEvent(t, { kind: "models", text: `${jev === null ? "Default models (no Jev)" : `Jev: ${jev}, so each chain starts at entry ${start}`}. ${list}` });
 					});
 					return undefined;
@@ -1213,7 +1223,69 @@ export function createPipeline(deps: PipelineDeps) {
 			}
 			const build = task.input.build || ticket.approved !== null;
 			if (build && !(await exists(join(ticket.run!, "spec.md")))) throw new Blocked("no spec.md in the run folder: run the spec stage first");
-			await advance(task, runtime, context, { phase: build ? "setup" : "spec", polls: 0 });
+			await advance(task, runtime, context, { phase: build ? "setup" : config.triage ? "triage" : "spec", polls: 0 });
+		},
+		triage: async (task, runtime, context) => {
+			let ticket = await ticketOf(task, runtime, context);
+			const skipTriage = !config.triage || ticket.source?.kind === "sentry" || ticket.type === "chore" || ticket.trigger?.kind === "chore";
+			if (skipTriage && ticket.triage?.accepted == null) {
+				await advance(task, runtime, context, { phase: "spec", step: null, polls: 0 }, (t) => {
+					if (config.triage && ticket.source?.kind !== "sentry") addEvent(t, { kind: "triage", text: `Triage skipped (${ticket.type === "chore" || ticket.trigger?.kind === "chore" ? "chore ticket" : "no triage needed"})` });
+				});
+				return;
+			}
+			if (ticket.triage?.accepted != null) {
+				if (ticket.slot === null) {
+					await advance(task, runtime, context, { phase: "admit", polls: 0 });
+					return;
+				}
+				await advance(task, runtime, context, { phase: "spec", step: null, polls: 0 });
+				return;
+			}
+			if (!(await runAgent(task, runtime, context, "triage", 1))) return;
+			ticket = await ticketOf(task, runtime, context);
+			const report = await readText(join(ticket.run!, "triage.md"));
+			if (report.trim() === "") throw new Blocked("triage agent wrote no triage.md");
+			await readOnly(ticket, task.state.checkpoint.stepHead, "triage agent");
+			const status = lastLine(report) === "STATUS: NEEDS_INPUT" ? "NEEDS_INPUT" : "READY";
+			const declared = /^Type:\s*(bug|feature|chore)\b/im.exec(report)?.[1]?.toLowerCase() as "bug" | "feature" | "chore" | undefined;
+			const type = declared ?? ticket.type ?? null;
+			const risk = /^Risk:\s*(.+)$/im.exec(report)?.[1]?.trim() ?? null;
+			if (status === "NEEDS_INPUT") {
+				await commentOnce(runtime, context, ticket, "triage-needs-input", `Triage needs input before coding:\n\n${report}`, true);
+				await setStatus(runtime, context, ticket, config.statuses.blocked);
+				await finish(task, runtime, context, { outcome: "needs_input", pr: null, reason: "triage needs answers" }, (t) => {
+					Object.assign(t, { type, state: "blocked", blocked: "triage has open questions: answer them in the ticket, then run it again", phase: "triage" });
+					t.triage = { status, type, risk, accepted: null };
+				});
+				return;
+			}
+			const auto = ticket.triageAutoAccept === true || config.triageAutoAccept;
+			if (ticket.triage?.accepted == null && auto) {
+				await runtime.commit(async (tx) => {
+					await editTicket(tx, ticket.id, (t) => {
+						t.triage = { status: "READY", type, risk, accepted: { at: Date.now(), by: "auto" } };
+						t.type = type;
+						addEvent(t, { kind: "triage", text: "Triage accepted automatically (TRIAGE_AUTO_ACCEPT)" });
+					});
+					return undefined;
+				}, context);
+				ticket = await ticketOf(task, runtime, context);
+			}
+			if (ticket.triage?.accepted == null) {
+				await releaseSlot(runtime, context, ticket);
+				await advance(task, runtime, context, { polls: task.state.checkpoint.polls + 1 }, (t) => {
+					t.state = "waiting_triage";
+					t.triage = { status: "READY", type, risk, accepted: null };
+					addEvent(t, { kind: "triage", text: `Triage READY (${type ?? "untyped"}): accept it to start the spec` });
+				});
+				await nap(gatePollMs, runtime.signal, ticket.id);
+				return;
+			}
+			await advance(task, runtime, context, { phase: ticket.slot === null ? "admit" : "spec", step: null, polls: 0 }, (t) => {
+				t.type = type;
+				t.triage = { status: "READY", type, risk, accepted: t.triage?.accepted ?? null };
+			});
 		},
 		spec: async (task, runtime, context) => {
 			const before = await ticketOf(task, runtime, context);
@@ -1274,13 +1346,14 @@ export function createPipeline(deps: PipelineDeps) {
 			const ticket = await ticketOf(task, runtime, context);
 			const spec = await readText(join(ticket.run!, "spec.md"));
 			const plan = await readText(join(ticket.run!, "plan.md"));
+			const wantGate = (task.input.gate || (ticket.route?.consequence ?? 0) > 0.7) && ticket.trigger?.kind !== "chore";
 			// With the gate, the versions you approve are attached (setup); without it, these are final.
-			if (!task.input.gate) {
+			if (!wantGate) {
 				await attachOnce(runtime, context, ticket, "spec.md", spec);
 				await attachOnce(runtime, context, ticket, "plan.md", plan);
 			}
 			await commentOnce(runtime, context, ticket, "spec", `SPEC\n\n${spec}\n\nPLAN\n\n${plan}`);
-			if (task.input.gate) {
+			if (wantGate) {
 				await setStatus(runtime, context, ticket, config.statuses.specReview);
 				await advance(task, runtime, context, { phase: "gate", polls: 0 }, (t) => {
 					t.state = "waiting_approval";
@@ -1445,6 +1518,11 @@ export function createPipeline(deps: PipelineDeps) {
 			}
 		},
 		docs: async (task, runtime, context) => {
+			const docTicket = await ticketOf(task, runtime, context);
+			if (docTicket.type === "chore" || docTicket.trigger?.kind === "chore") {
+				await advance(task, runtime, context, { phase: "runtime", step: null }, (t) => addEvent(t, { kind: "docs", text: "Docs writer skipped (chore ticket)" }));
+				return;
+			}
 			if (await hasRole(config.here, "docs")) {
 				if (!(await runAgent(task, runtime, context, "docs", 1))) return;
 				const after = await ticketOf(task, runtime, context);
@@ -1630,7 +1708,12 @@ export function createPipeline(deps: PipelineDeps) {
 			let ticket: Ticket | null = null;
 			let skipped = "";
 			try {
-				if (!(await runAgent(task, runtime, context, "judge", 1))) return;
+				const judgedTicket = await ticketOf(task, runtime, context);
+				if (judgedTicket.type === "chore" || judgedTicket.trigger?.kind === "chore") {
+					skipped = "chore ticket: judge skipped";
+					ticket = judgedTicket;
+				} else {
+					if (!(await runAgent(task, runtime, context, "judge", 1))) return;
 				ticket = await ticketOf(task, runtime, context);
 				const parsed = validateHandoff("judge", await readText(join(ticket.run!, "judge.json")), "judge.json");
 				if (!parsed.ok) throw new Blocked(parsed.faults.join("; "));
@@ -1647,6 +1730,7 @@ export function createPipeline(deps: PipelineDeps) {
 						await runtime.memo("pr-comment:judge", true, context);
 						await gitHost.comment(ticket.worktree!, ticket.pr!, await scrub(runtime, context, ticket, "the judge's comment", text)).catch(() => undefined);
 					}
+				}
 				}
 			} catch (error) {
 				if (error instanceof Blocked) skipped = error.message;
@@ -1784,6 +1868,12 @@ export function createPipeline(deps: PipelineDeps) {
 
 	/** Every phase: a Blocked error (or any other failure) blocks the ticket instead of faulting the task. */
 	const guarded = (phase: Phase): Handler => async (task, runtime, context) => {
+		// A per-ticket budget (TICKET_BUDGET_USD, a trigger budgetUsd, or the dashboard) stops the run.
+		const budgetTicket = await ticketOf(task, runtime, context);
+		if (budgetTicket.budgetUsd !== undefined && budgetTicket.budgetUsd > 0) {
+			const spent = budgetTicket.steps.reduce((sum, step) => sum + (step.usage?.cost ?? 0), 0);
+			if (spent >= budgetTicket.budgetUsd) throw new Blocked(`ticket budget of $${budgetTicket.budgetUsd.toFixed(2)} reached (spent $${spent.toFixed(2)}): raise the budget and Run again`);
+		}
 		// Paused: hold before the phase (a waiting phase must commit a changed checkpoint).
 		if ((await ticketOf(task, runtime, context)).paused) {
 			await runtime.commit(async (_tx, current) => ({ status: "running", checkpoint: { ...current.state.checkpoint, polls: current.state.checkpoint.polls + 1 } }), context);
