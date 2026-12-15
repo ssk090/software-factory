@@ -225,7 +225,7 @@ describe("pair mode", () => {
 			assert.equal(back.resumed, true);
 			const after = (await factory.ticket("T-69"))!;
 			assert.equal(after.pair, null);
-			assert.equal(after.handoffs, 1);
+			assert.equal(after.pairHandoffs, 1);
 			assert.ok(after.events.some((e) => e.kind === "pair" && e.actor === "alice" && /handed back pair mode/.test(e.text)));
 			assert.match(await readFile(join(w.data, "state", "audit.jsonl"), "utf8"), /pair\.handback/);
 			// Finish the run, then check timeout and stop close pair mode.

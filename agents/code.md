@@ -22,5 +22,8 @@ Do this:
 2. Run VERIFY_CMD (from Context) until it is clean. If none is given, use the checks the repo documents. Run the full test suite once at the end.
 3. Commit in logical commits. Put the ticket ID in each commit message.
 4. If you cannot finish safely, do not commit. Write RUN_DIR/blocked.md with the reason.
+5. Write RUN_DIR/code-report.json, valid JSON object only:
+   `{"status": "DONE|BLOCKED", "summary": "one line", "filesChanged": ["path", ...], "testsAdded": ["test name or path", ...], "testsPass": true|false}`
+   Use `BLOCKED` when you wrote blocked.md, and report whether the checks you ran passed. The factory validates it before verifying; a schema fault returns it to you once with the exact faults, then blocks the ticket.
 
 Reply with one short line when done.

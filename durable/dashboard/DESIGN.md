@@ -99,7 +99,10 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.stages`, `.stage`, `.stage-bar` | (ours: a stage track) | the top of the Timeline: the run's seven stages (Received, Spec or Root cause for Sentry tickets, Approval, Tests, Fix, Pull request, Ready; the Pull request bar is in three parts: opening the PR, the review, the fixes and the second review) as bars, labels in mono, then the current stage large with what it is doing. Bar: success = done, info with moving stripes and a glow = in progress, warning stripes = paused or waiting for you (waiting also glows), destructive = blocked, outlined and struck through = skipped in this run |
 | `.tl`, `.tl-item`, `.tl-dot` | (ours: a vertical Stepper) | one item per phase of the latest run. Dot: success = done, info and pulsing = running, warning = paused or waiting for you, destructive = blocked, dashed and faded = still ahead |
 | `.tl-step` | Item, as a button | an agent step under its phase: status Badge, name, model (truncated), own time, tokens, cost; opens the live view; `.watching` marks the one shown |
-| `.tl-note` | muted text | what happened in the phase: verify, review, PR, pauses; warning and destructive colours for those levels |
+| `.tl-note` | muted text | what happened in the phase: verify (including the fresh verifier time and `verify-fresh-<round>.log`), review, PR, pauses; warning and destructive colours for those levels |
+
+| `.tl-note` | muted text | what happened in the phase: verify, review, PR, pauses, and the one-line summary of each validated stage handoff (`kind: "handoff"`); warning and destructive colours for those levels |
+
 | `table.logs` | Table | Time, Level (small Badge), Event with its kind and step or phase under it; Select for level and kind, Input to search; newest first |
 | `.strip`, `.strip-legend`, `.strip-key`, `.strip-axis` | (ours: a strip chart) | one graph per signal: the last five minutes on the long x axis and a short y axis, an area in the series colour, a dashed grid, the current value in the legend, a gap for a null value. The series colours are the status tokens (`--info`, `--warning`, `--success`, `--teal`, `--violet`); the text is `--muted-foreground` |
 | `.perf-stats`, `.perf-card` | SectionCards and Card | the Performance view's stat row and its stacked cards (16px apart) |
@@ -107,6 +110,23 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.banner` | Alert (warning) | the budget is spent; above everything on the page |
 | `.notice` | Alert (warning), inline | the ticket is paused, why, and what happens next |
 | `.chip.sm` | Badge, small | inside dense rows (steps, log levels) |
+| `#tab-decisions` | Card + Table + Inputs + Select + Pre | the global decision ledger: filters (ticket, actor, kind, search), newest-first table, JSONL export and a detail pre on row click |
+| Sentry incident line | muted/error text + Buttons | suggested incident link summary with **Confirm cause** / **Dismiss cause**; ticket detail shows the confirmed/suggested link |
+
+| Detail budget bar | muted text + Input + Button | spend, tokens, ticket budget, remaining and the plan estimate, with a Set budget control calling `POST /api/tickets/:id/budget` |
+
+| ticket detail claims | muted text + Alert | claimed paths/symbols, overlaps with other active tickets and the `baseMoved` notice when a base move made the ticket stale |
+
+| `#lifecycle-body` | Table + Card | read-only lifecycle phases (kind, roles, gate, autonomy) and scheduled triggers with Run now, under Settings |
+| waiting_triage card | Card + Alert | the triage report summary with **Accept and plan** (primary) and **Close** actions; ticket badge `triage ready: accept` |
+| `#prompt-box` | Card + Input + Textarea + File input + Checkbox + Button | the prompt ticket composer under Factory runs: optional title, multiple image/file attachments, "Also create in ClickUp", text, and a note saying whether the spec and lane code models accept images |
+| `#github-rows` | Table | open GitHub issues assigned to you under My sprint, with labels, factory state and Plan spec / Open |
+| `#tab-settings` knowledge form | Card + Input + Textarea + Button | the Knowledge base block under the model lanes: id, title, Markdown/text file or pasted content, Import (add or update) and Remove per document; calls `GET/POST /api/knowledge` |
+
+
+
+
+
 
 ### Status vocabulary
 | Ticket state | Badge | Text |
@@ -149,3 +169,11 @@ Each row says which shadcn component the class stands for, so a future port is m
 - Do not rename ids or classes the script uses (`#tabs`, `#main.open`, `.act`, `.chip`, `.live`, `n-*`, `stat-*`) without changing the script.
 
 To move to React and the real shadcn components: add a Vite app next to `index.html`, run `npx shadcn@latest init`, build to static files, and let `server.ts` serve them with the token injected into a `<meta>` tag (the CSP would drop `'unsafe-inline'` for scripts in the process). Docker and CI then need a Node build step. The class-to-component table in section 7 is the porting map; the status table in section 7 becomes one `StatusBadge` component. The installed shadcn skill only activates once a `components.json` exists, so it starts helping at that point.
+
+
+## Work board
+
+The **Board** view (sidebar `data-tab="board"`, `GET /api/board`) is a horizontal rail of columns mapped on the server from `PHASES` in `durable/src/board.ts`:
+Intake (`queued`), Triage (only when a triage phase exists), Planning (`fetch`, `models`, `worktree`, `spec`, `plan`, `post-spec`, `gate`), Building (`setup` through `pr`), Review (`review`, `fix`, `push-fix`, `pr-summary-2`, `judge`, `report`, `in_review` tickets and PR review cards), Done (merged/closed work and PRs) and Canceled (stopped work, closed PRs). `columnForTicket` applies the state rules in one place; the client only renders the payload.
+
+Components reuse the existing tokens: each column is a dashed `--muted` rail with a dashed `--border`, and each card is `.board-card` with `.card` surfaces, `.chip` badges (`run`, `warn`, `bad`, `ok`), one primary `.act` action, and destructive/warning/success borders for blocked, paused/waiting and done cards. The header carries a Board/List segmented control (List opens the existing Factory runs table), search, state/source/assignee/type filters, sort, and filter persistence in `localStorage` (`sf.board`). Live updates come from the existing `/api/stream` overview event, debounced and skipped while a field is focused; reduced-motion rules apply to the live dot. Columns are 308px and scroll horizontally; below 760px they are 82vw.

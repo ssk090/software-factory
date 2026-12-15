@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
 import type { TaskId } from "@earendil-works/pi-durable";
+import { egressProxyName, prepareEgress, removeEgress } from "../src/egress.ts";
 import { dockerEnv, ensureContainer, reapOrphans, removeContainer } from "../src/env.ts";
 import { Factory } from "../src/host.ts";
 import { loadIndexOptions } from "../src/index/options.ts";
@@ -80,6 +81,49 @@ describe("docker sandbox", { skip: !docker && "Docker is not running", timeout: 
 		const ps = execFileSync("docker", ["exec", name, "sh", "-c", "cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' '"]).toString();
 		assert.doesNotMatch(ps, /sleep 43/);
 	});
+
+	it("allowlist egress reaches an allowlisted host through the proxy, and blocks other hosts, metadata and direct egress", { skip: !process.env.SANDBOX_TEST_IMAGE && "needs the software-factory image (SANDBOX_TEST_IMAGE)" }, async () => {
+		const w = await scratchRepo(homedir());
+		const cid = `EG-${process.pid}`;
+		const config = testConfig(w.repo, w.data, { SANDBOX: "docker", SANDBOX_IMAGE: IMAGE, SANDBOX_NETWORK: "allowlist", SANDBOX_ALLOWED_DOMAINS: "example.com", CACHE_VOLUME: "" });
+		const name = `factory-egress-${process.pid}`;
+		await mkdir(join(w.root, "run"), { recursive: true });
+		await mkdir(join(w.root, "git"), { recursive: true });
+		const egress = await prepareEgress(config, cid);
+		assert.ok(egress !== null);
+		try {
+			await ensureContainer({
+				name, image: IMAGE, worktree: w.repo, run: join(w.root, "run"), gitDir: join(w.root, "git"),
+				cacheVolume: "", extraArgs: [], network: egress.network, env: egress.env,
+			});
+			const exec = (command: string) => {
+				try {
+					return { code: 0, out: execFileSync("docker", ["exec", name, "bash", "-c", command], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }) };
+				} catch (error) {
+					const e = error as { status?: number; stdout?: string; stderr?: string };
+					return { code: e.status ?? 1, out: `${e.stdout ?? ""}${e.stderr ?? ""}` };
+				}
+			};
+			const allowed = exec("curl -fsS --max-time 20 https://example.com -o /dev/null && echo allowed");
+			assert.equal(allowed.code, 0, allowed.out);
+			assert.match(allowed.out, /allowed/);
+			const otherDomain = exec("curl -sS --max-time 10 http://example.org/ >/dev/null");
+			assert.notEqual(otherDomain.code, 0, "a domain outside the allowlist is blocked");
+			const metadata = exec("curl -sS --max-time 5 http://169.254.169.254/latest/meta-data/ >/dev/null");
+			assert.notEqual(metadata.code, 0, "the cloud metadata IP is blocked");
+			const direct = exec("env -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy curl -sS --max-time 5 https://example.com -o /dev/null");
+			assert.notEqual(direct.code, 0, "the internal network has no direct egress without the proxy");
+			const directIp = exec("env -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy curl -sS --max-time 5 http://93.184.216.34/ -o /dev/null");
+			assert.notEqual(directIp.code, 0, "a direct public IP is unreachable");
+			const proxyLogs = execFileSync("docker", ["logs", egressProxyName(config.dataDir)], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+			assert.match(proxyLogs, /BLOCK CONNECT example\.org:443|BLOCK GET example\.org/);
+		} finally {
+			await removeContainer(name);
+			await removeEgress(config, cid);
+			await removeContainer(egressProxyName(config.dataDir));
+			await rm(w.root, { recursive: true, force: true });
+		}
+	});
 });
 
 // The whole pipeline in the docker sandbox: needs the factory's image (git, bash), so CI's docker job
@@ -150,6 +194,66 @@ describe("pipeline in the docker sandbox", { skip: (!docker || process.env.SF_DO
 		} finally {
 			await removeContainer(name);
 			await rm(w.root, { recursive: true, force: true });
+		}
+	});
+
+	it("prepares the warm base once in Docker and seeds a ticket worktree from it", async () => {
+		const w = await scratchRepo(homedir());
+		await writeFile(join(w.repo, ".gitignore"), "node_modules\n");
+		w.git(w.repo, "add", ".gitignore");
+		w.git(w.repo, "commit", "-qn", "ignore node_modules");
+		w.git(w.repo, "push", "-q", "origin", "main");
+		const config = testConfig(w.repo, w.data, {
+			SANDBOX: "docker", SANDBOX_IMAGE: process.env.SANDBOX_TEST_IMAGE || "software-factory", CACHE_VOLUME: "",
+			WARM_SETUP: "1", SETUP_CMD: "mkdir -p node_modules && echo warm > node_modules/dep.txt", VERIFY_CMD: "test -f node_modules/dep.txt",
+		});
+		const { models } = fauxAgents();
+		const factory = await Factory.open({ config, models, lanes, tracker: new FakeTracker(), gitHost: new FakeGitHost(), sentry: null, log: () => {}, admitPollMs: 50 });
+		try {
+			await factory.start("T-WARMD", { gate: false });
+			const id = (await factory.ticket("T-WARMD"))!.taskId as TaskId;
+			await factory.harness.waitForTask(id, BACKGROUND_CONTEXT);
+			const t = (await factory.ticket("T-WARMD"))!;
+			assert.equal(t.state, "in_review", t.blocked ?? "");
+			assert.ok(t.events.some((e) => e.kind === "setup" && /Warm base .* seeded this worktree: SETUP_CMD will be skipped/.test(e.text)));
+			assert.match(await readFile(join(t.worktree!, "node_modules", "dep.txt"), "utf8"), /warm/);
+			const state = JSON.parse(await readFile(join(config.stateDir, "warm.json"), "utf8")) as { entries: Record<string, unknown> };
+			assert.equal(Object.keys(state.entries).length, 1);
+		} finally {
+			await factory.close();
+			await removeContainer("factory-t-warmd");
+
+			await rm(w.root, { recursive: true, force: true }).catch((error: NodeJS.ErrnoException) => {
+				if (error.code !== "EACCES" && error.code !== "EPERM") throw error;
+				const parent = dirname(w.root);
+				execFileSync("docker", ["run", "--rm", "--entrypoint", "rm", "-v", `${parent}:${parent}`, process.env.SANDBOX_TEST_IMAGE || "software-factory", "-rf", w.root]);
+			});
+		}
+	});
+
+	it("verifies the branch in a fresh verifier container and removes it and the temporary worktree", async () => {
+		const w = await scratchRepo(homedir());
+		const config = testConfig(w.repo, w.data, { SANDBOX: "docker", SANDBOX_IMAGE: process.env.SANDBOX_TEST_IMAGE || "software-factory", CACHE_VOLUME: "", VERIFY_CMD: "test -f README.md" });
+		const { models } = fauxAgents();
+		const factory = await Factory.open({ config, models, lanes, tracker: new FakeTracker(), gitHost: new FakeGitHost(), sentry: null, log: () => {}, admitPollMs: 50 });
+		try {
+			await factory.start("T-FVD", { gate: false });
+			const id = (await factory.ticket("T-FVD"))!.taskId as TaskId;
+			await factory.harness.waitForTask(id, BACKGROUND_CONTEXT);
+			const t = (await factory.ticket("T-FVD"))!;
+			assert.equal(t.state, "in_review", t.blocked ?? "");
+			assert.match(await readFile(join(t.run!, "verify-fresh-2.log"), "utf8"), /^$/);
+			assert.ok(t.events.some((e) => /Fresh verifier passed in .*verify-fresh-2\.log/.test(e.text)));
+			assert.throws(() => execFileSync("docker", ["inspect", "factory-verify-t-fvd-2"], { stdio: "ignore" }), "the fresh verifier container was removed");
+		} finally {
+			await factory.close();
+			await removeContainer("factory-t-fvd");
+
+			await rm(w.root, { recursive: true, force: true }).catch((error: NodeJS.ErrnoException) => {
+				if (error.code !== "EACCES" && error.code !== "EPERM") throw error;
+				const parent = dirname(w.root);
+				execFileSync("docker", ["run", "--rm", "--entrypoint", "rm", "-v", `${parent}:${parent}`, process.env.SANDBOX_TEST_IMAGE || "software-factory", "-rf", w.root]);
+			});
 		}
 	});
 });

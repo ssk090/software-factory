@@ -13,7 +13,7 @@
 // the PR is looked up before it is created, and comments are memoized before they are posted (a
 // crash in between loses a comment rather than posting it twice).
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord";
 import type { Models } from "@earendil-works/pi-ai";
@@ -32,22 +32,39 @@ import {
 } from "@earendil-works/pi-durable";
 import { backendCache, type BackendPr, backendsDir, backendTree, commitsAhead, plannedRepos, prepareBackend, pushBackend, uncommitted } from "./backends.ts";
 import type { Config } from "./config.ts";
+import { budgetState, estimateTicket, ticketUsage } from "./budget.ts";
+import { ClaimsDoc, extendClaims, findClaimConflicts, parseClaims, pathConflict, registerClaims, releaseClaims } from "./claims.ts";
 import { writeTicketContext } from "./context.ts";
+import { createContext7Extension } from "./context7.ts";
+import { addDecisionOnce, type DecisionInput } from "./decisions.ts";
+import { hasKnowledge } from "./knowledge.ts";
+import { fetchMcpContext } from "./mcp.ts";
 import { addEvent, type JudgeReport, type Revision, StepDoc, type StepRecord, type StepUsage, type Ticket, TicketDoc, type TicketEvent, TicketIndex } from "./docs.ts";
+import { egressEnv, prepareEgress, removeEgress } from "./egress.ts";
 import { containerName, type EnvFactory, ensureContainer, removeContainer } from "./env.ts";
 import { branchName, cellEnv, currentBranch, type GitIdentity, freezeTests, git, gitOk, head, prepareWorktree, push, run, testsKept, writeGuardHooks } from "./git.ts";
 import { writeIndexCatalog } from "./index/catalog.ts";
 import { indexScope, loadIndexOptions } from "./index/options.ts";
 import { scheduleIndexUpdate } from "./index/sync.ts";
+import { phaseLabel } from "./lifecycle.ts";
 import { learn, learnedVerify, learnVerify, readLessons } from "./lessons.ts";
+import { mergeLensReviews } from "./reviews.ts";
+import { escalateRoute, nearLimit, routeFor } from "./router.ts";
+import { ownsPath, parseTaskGraph, shouldDecompose, validateTaskGraph } from "./subagents.ts";
+import { handoffFile, handoffSummary, type Handoff, type HandoffRole, validateHandoff, validateHandoffValue } from "./handoffs.ts";
 import { formatUnneeded, keptOnPurpose, notInPlan, unneededFiles } from "./scope.ts";
 import { formatFindings, redact, scanBranch } from "./secrets.ts";
 import { answersSection, parseQuestions } from "./answers.ts";
+import { askingForChanges, resolveRisk, screenshotSection, withScreenshotSection, type RiskReport } from "./pr.ts";
 import type { GitHost, InlineComment } from "./github.ts";
 import { askJev, describe, startIndex } from "./jev.ts";
 import { chain, family, type Lanes, modelName, parseModel, pickModel, plannedModels, withOverrides } from "./lanes.ts";
 import { buildPrompt, hasRole, STEP_EXTENSIONS } from "./roles.ts";
 import { steFaults, steRoles } from "./ste.ts";
+import { usd } from "./throttle.ts";
+import { seedWorktreeFromWarm } from "./warm.ts";
+import { runFreshVerify } from "./verifier.ts";
+
 import { TicketGone, type Tracker } from "./tracker.ts";
 
 export type PipelineDeps = {
@@ -63,6 +80,8 @@ export type PipelineDeps = {
 	readonly gatePollMs?: number;
 	/** How often a queued ticket checks for a free slot (ms). */
 	readonly admitPollMs?: number;
+	/** Runtime override for AUTO_MERGE (ff auto-merge off turns it off without a restart). */
+	readonly autoMerge?: () => boolean;
 };
 
 export type PipelineInput = {
@@ -75,10 +94,10 @@ export type PipelineInput = {
 	readonly fresh: boolean;
 };
 
-type Step = { role: string; round: number; attempt: number; conversationId: number; model: string; started: number };
+type Step = { role: string; round: number; attempt: number; conversationId: number; model: string; started: number; extra?: string };
 type Phase =
-	| "start" | "admit" | "fetch" | "models" | "worktree" | "spec" | "plan" | "post-spec" | "gate" | "setup" | "verify-base"
-	| "test" | "code" | "verify-code" | "docs" | "runtime" | "sync-base" | "pr-summary" | "pr" | "review" | "fix" | "push-fix" | "pr-summary-2" | "judge" | "report";
+	| "start" | "admit" | "fetch" | "models" | "worktree" | "triage" | "spec" | "plan" | "post-spec" | "gate" | "claims" | "setup" | "verify-base"
+	| "test" | "subtasks" | "code" | "verify-code" | "docs" | "runtime" | "sync-base" | "pr-summary" | "pr" | "review" | "fix" | "push-fix" | "pr-summary-2" | "judge" | "report";
 export type Checkpoint = {
 	phase: Phase;
 	/** The running agent step, or null between steps. */
@@ -99,6 +118,15 @@ export type Checkpoint = {
 	repair?: { n: number; phase: Phase; kind: string; resume?: Step | null } | null;
 	/** Repairs so far in this run, per phase (MAX_REPAIRS each). */
 	repairs?: Record<string, number>;
+	/** Sequential sub-agent progress (task graph index and finished task ids). */
+	subtasks?: { index: number; done: string[] };
+	/** Parallel review lenses for the current round. */
+	lensReviews?: { round: number; items: { lens: string; conversationId: number; model: string; done: boolean; error: string | null; name: string }[] } | null;
+	/** The warm base key seeded into this ticket's worktree, so SETUP_CMD is skipped once. */
+	warmSeed?: string | null;
+	/** Schema retries used per step name (one per step). */
+	handoffTries?: Record<string, number>;
+
 };
 export type PipelineResult = { outcome: "in_review" | "draft" | "waiting" | "needs_input" | "blocked"; pr: string | null; reason: string | null };
 
@@ -109,13 +137,16 @@ export const PHASES: readonly { phase: Phase; label: string }[] = [
 	{ phase: "fetch", label: "Fetch the ticket" },
 	{ phase: "models", label: "Select models" },
 	{ phase: "worktree", label: "Prepare the worktree" },
+	{ phase: "triage", label: "Triage" },
 	{ phase: "spec", label: "Write the spec" },
 	{ phase: "plan", label: "Plan" },
 	{ phase: "post-spec", label: "Post the spec" },
 	{ phase: "gate", label: "Wait for your approval" },
+	{ phase: "claims", label: "Claim files" },
 	{ phase: "setup", label: "Set up (SETUP_CMD)" },
 	{ phase: "verify-base", label: "Check the base branch" },
 	{ phase: "test", label: "Write failing tests" },
+	{ phase: "subtasks", label: "Sub-tasks" },
 	{ phase: "code", label: "Write the code" },
 	{ phase: "verify-code", label: "Verify the code" },
 	{ phase: "docs", label: "Docs" },
@@ -168,6 +199,7 @@ const initial = (): Checkpoint => ({
 	freshDone: false,
 	repair: null,
 	repairs: {},
+	handoffTries: {},
 });
 
 /** Thrown inside a phase: the ticket is blocked with this reason (posted, status S_BLOCKED). */
@@ -217,14 +249,16 @@ const sleep = (ms: number, signal: AbortSignal) =>
 
 /** Files a step writes, cleared before the step starts (never when it continues after a restart). */
 const OUTPUTS: Record<string, (round: number) => string[]> = {
-	spec: () => ["spec.md"],
-	plan: () => ["plan.md"],
-	test: () => [],
-	code: () => ["blocked.md"],
-	docs: () => [],
+	triage: () => ["triage.md"],
+	spec: () => ["spec.md", "spec-report.json"],
+	plan: () => ["plan.md", "plan-report.json", "claims.json", "task-graph.json"],
+	test: () => ["test-report.json"],
+	code: () => ["blocked.md", "code-report.json"],
+	docs: () => ["docs-report.json"],
+
 	"pr-summary": () => ["pr-title.txt", "pr-body.md"],
-	review: (round) => [`review-${round}.md`, `review-${round}.comments.json`],
-	fix: () => [],
+	review: (round) => [`review-${round}.md`, `review-${round}.comments.json`, "review-report.json"],
+	fix: () => ["fix-report.json"],
 	judge: () => ["judge.json"],
 	coordinate: (round) => [`repair-${round}.md`, "blocked.md"],
 };
@@ -232,8 +266,9 @@ const OUTPUTS: Record<string, (round: number) => string[]> = {
 const SETUP_PHASES = new Set<Phase>(["start", "admit", "fetch", "models", "worktree"]);
 /** Everything a fresh run removes from the run folder. */
 const RUN_OUTPUTS = [
-	"spec.md", "plan.md", "tests.md", "test-changes.md", "blocked.md", "docs.md", "fix-notes.md", "pr-title.txt",
+	"triage.md", "spec.md", "plan.md", "claims.json", "task-graph.json", "tests.md", "test-changes.md", "blocked.md", "docs.md", "fix-notes.md", "pr-title.txt",
 	"pr-body.md", "judge.json", "judge.txt", "verify-failed.md", "guard.log", "runtime.md", "test-red.log",
+	"spec-report.json", "plan-report.json", "test-report.json", "code-report.json", "docs-report.json", "review-report.json", "fix-report.json",
 ];
 
 /** A line that marks a P1 or P2 finding: a finding line, a heading, a table row, or a severity emoji. */
@@ -260,11 +295,10 @@ function judgeReport(raw: unknown): JudgeReport | null {
 	};
 }
 
-/** judge.json without a Markdown code fence, when the model wrapped it. */
-const unfence = (text: string) => /^\s*```(?:json)?\s*\n([\s\S]*?)\n```\s*$/.exec(text)?.[1] ?? text;
-
 export function createPipeline(deps: PipelineDeps) {
 	const { config, tracker, gitHost, lanes, models } = deps;
+	const label = (phase: string) => phaseLabel(config.lifecycle, phase);
+	const stepExtensions = [...STEP_EXTENSIONS, createContext7Extension(config, deps.log)];
 	const gatePollMs = deps.gatePollMs ?? 5000;
 	// A waiting phase (the gate, a pause, the queue) sleeps until its next poll or until it is woken:
 	// an approval, a continue or a free slot takes effect at once, not at the next poll.
@@ -297,13 +331,14 @@ export function createPipeline(deps: PipelineDeps) {
 		ticket.updated = Date.now();
 	};
 	/** Commit the next checkpoint (merged over the current one), with ticket changes, atomically. */
-	const advance = (task: T, runtime: R, context: Context, next: Partial<Checkpoint>, edit?: Edit) =>
+	const advance = (task: T, runtime: R, context: Context, next: Partial<Checkpoint>, edit?: Edit, decision?: { key: string; input: (ticket: Ticket) => Omit<DecisionInput, "ticket" | "run" | "phase"> }) =>
 		runtime.commit(async (tx, current) => {
 			const was = current.state.checkpoint;
 			const checkpoint = { ...was, ...next };
 			// A new phase starts without a step (and so does a new round of the same agent).
 			const entering = checkpoint.phase !== was.phase || checkpoint.round !== was.round;
 			if (entering) Object.assign(checkpoint, { step: null, stepHead: null });
+			let snapshot = null as Ticket | null;
 			await editTicket(tx, task.input.ticketId, (ticket) => {
 				ticket.phase = checkpoint.phase;
 				// Where a later run continues if this one is stopped or blocked.
@@ -311,14 +346,22 @@ export function createPipeline(deps: PipelineDeps) {
 				const rounds = checkpoint.round > 1 && (checkpoint.phase === "review" || checkpoint.phase === "fix" || checkpoint.phase === "code");
 				if (entering) addEvent(ticket, { kind: "phase", text: `${label(checkpoint.phase)}${rounds ? ` (round ${checkpoint.round})` : ""}` });
 				edit?.(ticket);
+				snapshot = ticket;
 			});
+			if (decision !== undefined && snapshot !== null) {
+				const snap = snapshot as Ticket;
+				await addDecisionOnce(tx, { ticket: snap.id, run: snap.run, phase: snap.phase, ...decision.input(snap) }, decision.key);
+			}
 			return { status: "running", checkpoint };
 		}, context);
 	const finish = async (task: T, runtime: R, context: Context, result: PipelineResult, edit: Edit) => {
 		// The ticket's sandbox container goes with its run (a later run makes a new one).
-		const name = container(await ticketOf(task, runtime, context));
+		const endedTicket = await ticketOf(task, runtime, context);
+		const name = container(endedTicket);
 		if (name !== null) await removeContainer(name);
+		await removeEgress(config, endedTicket.cid);
 		await runtime.commit(async (tx) => {
+			releaseClaims(tx, await tx.doc(ClaimsDoc), task.input.ticketId);
 			await editTicket(tx, task.input.ticketId, (ticket) => {
 				edit(ticket);
 				ticket.slot = null;
@@ -344,8 +387,10 @@ export function createPipeline(deps: PipelineDeps) {
 	const paths = (ticket: Ticket) => ({ run: ticket.run!, worktree: ticket.worktree!, branch: ticket.branch! });
 	const log = (ticket: Ticket, line: string) => deps.log(`${ticket.cid} ${line}`);
 	const container = (ticket: Ticket) => containerName(config, ticket.cid);
-	const cell = (ticket: Ticket) =>
-		cellEnv({ cid: ticket.cid, slot: ticket.slot ?? 0, hooksDir: join(ticket.run!, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity: deps.identity });
+	const cell = (ticket: Ticket) => ({
+		...cellEnv({ cid: ticket.cid, slot: ticket.slot ?? 0, hooksDir: join(ticket.run!, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity: deps.identity }),
+		...egressEnv(config.egress, config.dataDir),
+	});
 
 	/** Record an event on the ticket in a commit of its own (for effects outside the session). */
 	const note = (runtime: R, context: Context, ticketId: string, event: Pick<TicketEvent, "kind" | "text"> & Partial<TicketEvent>) =>
@@ -429,7 +474,37 @@ export function createPipeline(deps: PipelineDeps) {
 		} catch (error) {
 			throw new Repairable("push", verified ? `git push was refused by the remote (${config.prePush ? "the pre-push hook passed in the sandbox" : "the pre-push hook is off, PRE_PUSH=0"})` : "git push was refused (the repo's pre-push hooks, or the remote)", message(error));
 		}
+		return { hookPassed: config.prePush };
 	};
+	/** Files changed on the ticket branch vs the base branch. */
+	const changedFiles = async (worktree: string): Promise<string[]> =>
+		(await gitOk(worktree, "diff", "--name-only", `origin/${config.base}...HEAD`)).split("\n").map((f) => f.trim()).filter((f) => f !== "");
+	/** The risk report: deterministic path rules plus RUN_DIR/pr-summary.json (missing/invalid fails safe high). */
+	const riskOf = async (ticket: Ticket): Promise<RiskReport> => {
+		const summaryText = await readText(join(ticket.run!, "pr-summary.json")).catch(() => "");
+		return resolveRisk({ files: await changedFiles(ticket.worktree!), summaryText });
+	};
+	const riskSection = (risk: RiskReport): string => {
+		const lines = ["", "## Risk", "", `Level: ${risk.level}`, ""];
+		for (const r of risk.reasons.slice(0, 8)) lines.push(`- ${r}`);
+		for (const u of risk.undo.slice(0, 4)) lines.push(`- If this is wrong: ${u}`);
+		if (risk.apiChanges.length > 0) lines.push(`- API changes: ${risk.apiChanges.join("; ")}`);
+		if (risk.thirdParty.length > 0) lines.push(`- Third-party impact: ${risk.thirdParty.join("; ")}`);
+		lines.push("");
+		return lines.join("\n");
+	};
+	const withRiskSection = (body: string, risk: RiskReport): string => {
+		if (/^##\s+Risk\b/m.test(body)) return body;
+		return `${body.trimEnd()}\n${riskSection(risk)}`;
+	};
+	const screenshotMissing = (ticket: Ticket): string | null => {
+		if (ticket.runtime?.verdict === "PASS") return "Screenshots: missing (the runtime check passed without saving any screenshot). A missing screenshot is not a pass.";
+		if (ticket.runtime?.verdict === "FAIL") return "Screenshots: not run (the runtime check failed). A missing screenshot is not a pass.";
+		if (ticket.runtime?.verdict === "not run") return "Screenshots: not run (the runtime check ran no check). A missing screenshot is not a pass.";
+		return "Screenshots: not run (the browser check did not run). A missing screenshot is not a pass.";
+	};
+	const prBodyWithScreenshots = (ticket: Ticket, body: string): string =>
+		withScreenshotSection(body, screenshotSection(ticket.screenshotUrls ?? [], (ticket.screenshotUrls ?? []).length > 0 ? null : screenshotMissing(ticket)));
 
 	/**
 	 * Post a review on the PR: the review file as its body and the reviewer's inline comments at their
@@ -455,6 +530,13 @@ export function createPipeline(deps: PipelineDeps) {
 	};
 
 	/** A comment on the ticket, at most once per key (memo first: a crash loses it, never doubles it). */
+	/** One comment on the PR (memoized like the tracker comments, so a retry does not post it twice). */
+	const prCommentOnce = async (runtime: R, context: Context, ticket: Ticket, key: string, text: string) => {
+		if (ticket.pr === null) return;
+		if ((await runtime.memo<boolean>(`pr-comment:${key}`, context)) !== undefined) return;
+		await runtime.memo(`pr-comment:${key}`, true, context);
+		await gitHost.comment(ticket.worktree!, ticket.pr, await scrub(runtime, context, ticket, "a PR comment", text)).catch(() => undefined);
+	};
 	const commentOnce = async (runtime: R, context: Context, ticket: Ticket, key: string, text: string, always = false) => {
 		if (!(always || config.trackerComments)) return;
 		if ((await runtime.memo<boolean>(`comment:${key}`, context)) !== undefined) return;
@@ -508,23 +590,35 @@ export function createPipeline(deps: PipelineDeps) {
 	 * verify <round>: the factory runs VERIFY_CMD itself and does not take an agent's word. Round 1 is
 	 * the untouched base branch. When that already fails, the gate only reports.
 	 */
-	const verify = async (ticket: Ticket, round: number, baselineRed: boolean, context: Context, logName = `verify-${round}.log`, retry = 0): Promise<{ ok: boolean; killed: boolean; tail: string; retried: boolean }> => {
-		if (!config.verifyCmd) return { ok: true, killed: false, tail: "", retried: false };
+	const verify = async (ticket: Ticket, round: number, baselineRed: boolean, context: Context, logName = `verify-${round}.log`, retry = 0, fresh = false): Promise<{ ok: boolean; killed: boolean; tail: string; retried: boolean; ms: number; freshLog: string | null }> => {
+		if (!config.verifyCmd) return { ok: true, killed: false, tail: "", retried: false, ms: 0, freshLog: null };
+		const freshLog = fresh ? (round === 0 ? "verify-fresh-sync.log" : `verify-fresh-${round}.log`) : null;
 		const runOnce = async () => {
-			const code = await exec(ticket, await verifyCommand(), logName, context);
-			const text = await readText(join(ticket.run!, logName));
-			const tailText = text.split("\n").slice(-120).join("\n");
-			// Killed (out of memory, SIGKILL) is no result at all: never a red base, and not the code's fault.
-			return { code, text, tail: tailText, killed: code !== 0 && KILLED.test(tailText) };
+			const started = Date.now();
+			if (!fresh || freshLog === null) {
+				const code = await exec(ticket, await verifyCommand(), logName, context);
+				const text = await readText(join(ticket.run!, logName));
+				const tailText = text.split("\n").slice(-120).join("\n");
+				// Killed (out of memory, SIGKILL) is no result at all: never a red base, and not the code's fault.
+				return { code, text, tail: tailText, killed: code !== 0 && KILLED.test(tailText), ms: Date.now() - started };
+			}
+			const result = await runFreshVerify({ config, ticket, round, command: await verifyCommand(), context, identity: deps.identity, logName: freshLog });
+			if (result.setupFailed) throw new Blocked(`fresh verifier SETUP_CMD failed (exit ${result.code}, ${result.setupLog ?? freshLog}): ${result.tail.slice(0, 500)}`);
+			const text = await readText(join(ticket.run!, freshLog));
+			// Keep the usual verify-N.log name as the copy the pipeline and reviewer read.
+			await writeFile(join(ticket.run!, logName), text);
+			return { code: result.code, text, tail: result.tail, killed: result.killed, ms: result.ms };
 		};
 		let result = await runOnce();
 		let retried = false;
+		let totalMs = result.ms;
 		// A check that fails once and passes on a retry is flaky: it must not send the coder back, and the
 		// coordinator hears only about the failures that stay. A killed run has no result, so no retry.
 		if (result.code !== 0 && !result.killed && retry > 0) {
 			retried = true;
 			const first = result;
 			result = await runOnce();
+			totalMs += result.ms;
 			const head = `[factory] VERIFY_CMD failed once (exit ${first.code}). Its last lines:\n${first.text.split("\n").slice(-60).join("\n")}\n\n[factory] the retry:\n`;
 			await writeFile(join(ticket.run!, logName), `${head}${result.text}`);
 			result.tail = (await readText(join(ticket.run!, logName))).split("\n").slice(-120).join("\n");
@@ -545,7 +639,7 @@ export function createPipeline(deps: PipelineDeps) {
 			if (baselineRed) lines.push("", `The same command also fails on ${config.base} before this ticket (verify-1.log). A failure that ${config.base} does not have, such as a new failing test or a new type error, is this ticket's bug: the reviewer counts it as a P1. Last lines on ${config.base}:`, "", base === "" ? "(no output)" : fenced(base));
 			await writeFile(failed, `${lines.join("\n")}\n`);
 		}
-		return { ok, killed: result.killed, tail: result.tail, retried };
+		return { ok, killed: result.killed, tail: result.tail, retried, ms: totalMs, freshLog };
 	};
 	const KILLED_HELP = `give the sandbox more memory (SANDBOX_ARGS="--memory 8g", and Docker's own memory limit) or lower the check's parallelism, then Run again`;
 	/** VERIFY_CMD, or the way to run it that the coordinator found fits this machine. */
@@ -558,7 +652,7 @@ export function createPipeline(deps: PipelineDeps) {
 	 * has not failed this step), clear its outputs, and create its conversation in the same commit
 	 * that records it in the checkpoint. Throws Blocked when no model is left.
 	 */
-	const startStep = async (task: T, runtime: R, context: Context, role: string, round: number): Promise<void> => {
+	const startStep = async (task: T, runtime: R, context: Context, role: string, round: number, extra = ""): Promise<void> => {
 		const cp = task.state.checkpoint;
 		const ticket = await ticketOf(task, runtime, context);
 		const { run, worktree } = paths(ticket);
@@ -578,10 +672,17 @@ export function createPipeline(deps: PipelineDeps) {
 			: role === "review" && coder ? family(parseModel(coder.model)!) : null;
 		// A model that failed this step in this run is skipped; a later run tries it again.
 		const failed = new Set(earlier.filter((s) => s.status === "failed" && s.taskId === task.id).map((s) => s.model));
-		const skip = (m: ModelRef) => (failed.has(modelName(m)) ? "failed earlier in this step" : null);
-		// Your model for this role on this ticket comes first. Else the chain starts where Jev pointed.
+		const skip = (m: ModelRef) => (failed.has(modelName(m)) ? "failed earlier in this step" : nearLimit(m.provider, config.tiers) ? "provider near subscription limit" : null);
+		// Your model for this role on this ticket comes first. Else route by task type, Jev complexity,
+		// consequence, plan size, repos, AC count and round.
+		const plan = await readText(join(run, "plan.md"));
+		const spec = await readText(join(run, "spec.md"));
+		const files = new Set([...plan.matchAll(/(?:^|[\s`])((?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]+)(?:`|\b)/g)].map((m) => m[1]!)).size;
+		const acs = [...spec.matchAll(/^\s*(?:[-*]\s*)?(AC-\d+)\b/gim)].length;
+		const repos = Math.max(1, new Set([...plan.matchAll(/^Repos:\s*(.+)$/gim)].flatMap((m) => m[1]!.split(",").map((x) => x.trim().split(/\s+/)[0]!)).filter(Boolean)).size);
+		const routed = routeFor(config.tiers, { role, jevComplexity: ticket.route?.complexity ?? null, consequence: ticket.route?.consequence ?? null, files, repos, acs, round });
 		const own = ticket.models?.[role] !== undefined;
-		const route = { lanes: withOverrides(lanes, ticket.models), models, role, attempt: 1, skip, start: own ? 0 : (ticket.route?.start ?? 0) };
+		const route = { lanes: withOverrides(lanes, ticket.models), models, role, attempt: 1, skip, start: own ? 0 : (ticket.route === null || ticket.route === undefined ? 0 : routed.start) };
 		let { model, skipped } = await pickModel({ ...route, avoidFamily: avoid });
 		if (model === null && avoid !== null) {
 			// No other model family has a login: a reviewer of the coder's family beats no review.
@@ -596,6 +697,7 @@ export function createPipeline(deps: PipelineDeps) {
 			await appendFile(join(run, "route.log"), `${new Date().toISOString()} ${role}-${round}-${attempt}: ${skipped.join("; ")}\n`);
 			await note(runtime, context, ticket.id, { kind: "step", level: "warn", step: `${role}-${round}-${attempt}`, text: `Models skipped: ${skipped.join("; ")}` });
 		}
+		await appendFile(join(run, "route.log"), `${new Date().toISOString()} ${role}-${round}-${attempt}: tier ${own ? "override" : routed.tier} task ${routed.taskType} start ${route.start} (${routed.reason})\n`);
 		if (model === null) throw new Blocked(`no model left for the ${role} agent: every model in its lane failed or has no login (see route.log)`);
 		// A new attempt starts clean: its old outputs go, so a missing output is this attempt's fault.
 		for (const file of OUTPUTS[role]?.(round) ?? []) await rm(join(run, file), { force: true });
@@ -604,7 +706,7 @@ export function createPipeline(deps: PipelineDeps) {
 		const name = `${role}-${round}-${attempt}`;
 		await runtime.commit(async (tx, current) => {
 			const conversation = await tx.createConversation({ ownership: { kind: "task", taskId: task.id } });
-			await configure(tx, conversation.id, { model, cwd: worktree, extensions: STEP_EXTENSIONS, tools: null, modelTools: null });
+			await configure(tx, conversation.id, { model, cwd: worktree, extensions: stepExtensions, tools: null, modelTools: null });
 			Object.assign(await tx.doc(StepDoc, conversation.id), { ticketId: ticket.id, name, role, worktree, run, slot: ticket.slot ?? 0 });
 			// The provider session id the step's requests carry: the throttle holds a paused ticket's requests by it.
 			const { sessionId } = await tx.doc(ProviderDoc, conversation.id);
@@ -617,7 +719,7 @@ export function createPipeline(deps: PipelineDeps) {
 				t.steps.push(record);
 				addEvent(t, { kind: "step", step: name, text: `${name} started on ${modelName(model)}` });
 			});
-			const step: Step = { role, round, attempt, conversationId: conversation.id, model: modelName(model), started: record.started };
+			const step: Step = { role, round, attempt, conversationId: conversation.id, model: modelName(model), started: record.started, ...(extra !== "" ? { extra } : {}) };
 			return { status: "running", checkpoint: { ...current.state.checkpoint, step, stepHead } };
 		}, context);
 		log(ticket, `${name} on ${modelName(model)}`);
@@ -640,24 +742,33 @@ export function createPipeline(deps: PipelineDeps) {
 			portSpan: config.cellPortSpan, repoSkillDirs: config.repoSkillDirs, skillsPath: config.skillsPath,
 			lessons: await readLessons(config.stateDir, step.role),
 			index: config.indexAuto,
+			knowledge: await hasKnowledge(config.indexDir),
+			mcp: config.mcp.enabled && config.mcp.servers.length > 0,
 			backends: await backendsOf(ticket),
 			backendBase: config.backendBase,
 			repos: config.repos,
 			context: config.repos.length > 0,
+			attachments: ticket.attachments ?? [],
+			context7: config.context7,
+
 			log: (line) => log(ticket, line),
 		});
 		const { skills } = builtPrompt;
 		const prompt = `${builtPrompt.prompt}${answersSection(ticket.answers ?? [], ticket.questions ?? [])}`;
+		const fullPrompt = step.extra === undefined ? prompt : `${prompt}\n\n${step.extra}`;
 		// What the step got, for the scoreboard: a prompt or model change is then a different attempt.
-		const promptHash = createHash("sha256").update(prompt).digest("hex").slice(0, 12);
+		const promptHash = createHash("sha256").update(fullPrompt).digest("hex").slice(0, 12);
 		await runtime.commit(async (tx) => {
+			let laneNames: string[] = [];
 			await editTicket(tx, ticket.id, (t) => {
 				const record = t.steps.find((s) => s.name === name);
 				if (record !== undefined) Object.assign(record, { promptHash, skills });
+				laneNames = record?.lane ?? [];
 			});
+			await addDecisionOnce(tx, { ticket: ticket.id, run: ticket.run, step: name, phase: ticket.phase, actor: `agent:${step.role}`, kind: "model", decision: step.model, summary: `${name} on ${step.model} (${promptHash})`, evidence: { file: `steps/${name}` }, model: step.model, promptHash, skills, lane: laneNames }, `model:${ticket.id}:${name}`);
 			return undefined;
 		}, context);
-		const submission = await handle.submit({ type: "input", content: prompt, requestId: `step:${name}` }, context);
+		const submission = await handle.submit({ type: "input", content: fullPrompt, requestId: `step:${name}` }, context);
 		// AGENT_TIMEOUT counts the step's own time: time the ticket spent paused moves the deadline.
 		let timedOut = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -710,10 +821,10 @@ export function createPipeline(deps: PipelineDeps) {
 	 * moves on. Returns false after starting an attempt (the first, or the next after a failure): the
 	 * phase runs again from that checkpoint and waits for it.
 	 */
-	const runAgent = async (task: T, runtime: R, context: Context, role: string, round: number): Promise<boolean> => {
+	const runAgent = async (task: T, runtime: R, context: Context, role: string, round: number, extra = ""): Promise<boolean> => {
 		const step = task.state.checkpoint.step;
 		if (step !== null && step.role === role && step.round === round && (await awaitStep(task, runtime, context, step))) return true;
-		await startStep(task, runtime, context, role, round);
+		await startStep(task, runtime, context, role, round, extra);
 		return false;
 	};
 
@@ -762,6 +873,114 @@ export function createPipeline(deps: PipelineDeps) {
 			: { kind: "ste", level: "warn", step: step.name, text: `${file} still breaks ${faults.hard} rule(s)${failed ? ` (${failed})` : ""}: see the log of ${step.name}` });
 	};
 	const latestDone = (ticket: Ticket, role: string) => ticket.steps.findLast((s) => s.role === role && s.status === "done");
+	const stepFor = (ticket: Ticket, role: string, round: number) => ticket.steps.findLast((s) => s.role === role && s.round === round && s.status === "done");
+	/** The validated handoff of a role's latest finished step (from the ticket), or null. */
+	const latestHandoff = (ticket: Ticket, role: HandoffRole): Handoff | null => {
+		const step = ticket.steps.findLast((s) => s.role === role && s.status === "done");
+		const value = step ? ticket.handoffs?.[step.name] : undefined;
+		return value === undefined ? null : (value as Handoff);
+	};
+	/** Repos the plan names, from its validated handoff when there is one. */
+	const plannedReposOf = async (ticket: Ticket) => {
+		const plan = latestHandoff(ticket, "plan");
+		const repos = plan?.repos;
+		return Array.isArray(repos) ? repos.filter((r): r is string => typeof r === "string") : plannedRepos(await readText(join(ticket.run!, "plan.md")));
+	};
+	/**
+	 * An older run's report, parsed from its Markdown, when the sidecar JSON is absent. The schemas
+	 * stay enforced; a role with no old report file (code, fix) has no fallback.
+	 */
+	const legacyHandoff = async (role: HandoffRole, ticket: Ticket, round: number): Promise<unknown | null> => {
+		const file = (name: string) => readText(join(ticket.run!, name));
+		switch (role) {
+			case "spec": {
+				const spec = await file("spec.md");
+				if (spec.trim() === "") return null;
+				const acIds = [...new Set([...spec.matchAll(/^\s*(?:[-*]\s*)?(AC-\d+)\b/gim)].map((m) => m[1]!.toUpperCase()))];
+				const repos = [...new Set([...spec.matchAll(/`([a-z0-9][a-z0-9._-]*)`/gi)].map((m) => m[1]!))].filter((r) => config.repos.some((x) => x.name === r) || config.backends.some((b) => b.name === r));
+				return { status: lastLine(spec) === "STATUS: NEEDS_INPUT" ? "NEEDS_INPUT" : "READY", repos, acIds };
+			}
+			case "plan": {
+				const plan = await file("plan.md");
+				if (plan.trim() === "") return null;
+				return { files: [], tests: [], repos: plannedRepos(plan), testCmd: planTestCmd(plan) };
+			}
+			case "test": {
+				const tests = await file("tests.md");
+				if (tests.trim() === "") return null;
+				return { status: "READY", summary: tests.split("\n").find((l) => l.trim() !== "")?.trim().slice(0, 240) ?? "tests written", tests: [] };
+			}
+			case "docs": {
+				const docs = await file("docs.md");
+				if (docs.trim() === "") return null;
+				const none = /^No docs change needed/im.test(docs.trim());
+				const names = [...docs.matchAll(/(?:^|[\s`])((?:docs?|README|CHANGELOG)[\w./-]*\.(?:md|txt|rst))/gim)].map((m) => m[1]!);
+				return { status: none ? "NONE" : "UPDATED", summary: docs.split("\n").find((l) => l.trim() !== "")?.trim().slice(0, 240) ?? "", filesChanged: [...new Set(names)] };
+			}
+			case "review": {
+				const review = await file(`review-${round}.md`);
+				if (review.trim() === "") return null;
+				const declared = /^VERDICT: (PASS|FIX)$/.exec(lastLine(review))?.[1] ?? null;
+				const blocking = review.split("\n").find((l) => BLOCKING.test(l))?.trim() ?? null;
+				return { verdict: declared === "PASS" && blocking === null ? "PASS" : "FIX", findings: blocking === null ? [] : [{ severity: "P1", text: blocking.slice(0, 500) }], comments: await inlineComments(join(ticket.run!, `review-${round}.comments.json`)) };
+			}
+			case "fix": {
+				const notes = await file("fix-notes.md");
+				if (notes.trim() === "") return null;
+				return { status: "FIXED", summary: notes.split("\n").find((l) => l.trim() !== "")?.trim().slice(0, 240) ?? "", filesChanged: [] };
+			}
+			default:
+				return null;
+		}
+	};
+	/** Record a validated handoff on the ticket, once per step, and show it on the timeline. */
+	const recordHandoff = async (runtime: R, context: Context, ticket: Ticket, role: HandoffRole, step: StepRecord, value: Handoff) => {
+		const summary = handoffSummary(role, value);
+		await runtime.commit(async (tx) => {
+			await editTicket(tx, ticket.id, (t) => {
+				t.handoffs ??= {};
+				const handoffs = t.handoffs;
+				if (handoffs[step.name] !== undefined) return;
+				handoffs[step.name] = value as JsonObject;
+				addEvent(t, { kind: "handoff", step: step.name, text: `${role} handoff: ${summary}`.slice(0, 400) });
+			});
+			return undefined;
+		}, context);
+	};
+	/**
+	 * Validate a step's sidecar report before the phase advances. A missing sidecar falls back to
+	 * the old Markdown parser; an invalid report goes back to the same agent once with the exact
+	 * fault list, then blocks the ticket with the field names.
+	 */
+	const requireHandoff = async (task: T, runtime: R, context: Context, role: HandoffRole, round: number, step: StepRecord): Promise<Handoff> => {
+		const ticket = await ticketOf(task, runtime, context);
+		const file = handoffFile(role);
+		const check = async () => {
+			const text = await readText(join(ticket.run!, file));
+			if (text.trim() !== "") return validateHandoff(role, text, file);
+			const legacy = await legacyHandoff(role, ticket, round);
+			return legacy === null ? { ok: false as const, faults: [`${file} is missing`] } : validateHandoffValue(role, legacy, file);
+		};
+		let result = await check();
+		if (result.ok) {
+			await recordHandoff(runtime, context, ticket, role, step, result.value);
+			return result.value;
+		}
+		const tries = task.state.checkpoint.handoffTries?.[step.name] ?? 0;
+		if (tries >= 1) throw new Blocked(`${role} report is not valid (${file}): ${result.faults.join("; ")}`);
+		await runtime.commit(async (_tx, current) => ({
+			status: "running",
+			checkpoint: { ...current.state.checkpoint, handoffTries: { ...(current.state.checkpoint.handoffTries ?? {}), [step.name]: tries + 1 } },
+		}), context);
+		await note(runtime, context, ticket.id, { kind: "handoff", level: "warn", step: step.name, text: `${step.name}: ${file} has schema faults, so the agent fixes it once: ${result.faults.join("; ")}`.slice(0, 500) });
+		const failed = await ask(runtime, context, step.conversationId, `The factory checked RUN_DIR/${file} against its schema and found these faults:\n- ${result.faults.join("\n- ")}\n\nRewrite RUN_DIR/${file} with the write tool: valid JSON only, with the fields your instructions name. Change nothing else. Reply with one short line.`, `handoff:${step.name}`);
+		if (failed !== null) throw new Blocked(`${role} report is not valid (${file}): ${result.faults.join("; ")} (the retry failed: ${failed})`);
+		await refreshUsage(runtime, context, ticket.id, step);
+		result = await check();
+		if (!result.ok) throw new Blocked(`${role} report is not valid (${file}): ${result.faults.join("; ")}`);
+		await recordHandoff(runtime, context, ticket, role, step, result.value);
+		return result.value;
+	};
 	/**
 	 * Ask the agent that wrote a file to change it, in its own conversation, and lint its prose.
 	 * Returns the failure, or null when the file changed.
@@ -870,7 +1089,7 @@ export function createPipeline(deps: PipelineDeps) {
 	 */
 	const pushBackends = async (ticket: Ticket, runtime: R, context: Context): Promise<BackendPr[]> => {
 		const prs: BackendPr[] = [];
-		const planned = plannedRepos(await readText(join(ticket.run!, "plan.md")));
+		const planned = await plannedReposOf(ticket);
 		for (const b of config.backends) {
 			const tree = backendTree(ticket.worktree!, b.name);
 			if (!(await exists(tree))) continue;
@@ -943,6 +1162,156 @@ export function createPipeline(deps: PipelineDeps) {
 		if (changed.length > 0) throw new Blocked(`${label} changed tests written from the spec without naming them in test-changes.md: ${changed.join(" ")}`);
 	};
 
+	const budgetOverEstimate = (t: Ticket): boolean => {
+		const limit = t.budgetUsd ?? config.ticketBudgetUsd;
+		if (limit <= 0) return false;
+		return ticketUsage(t).cost + (t.estimate?.costMax ?? 0) > limit;
+	};
+	/** Re-route after the plan, a FIX review, a failed verify or a steer: ask Jev again or escalate a tier. */
+	const reroute = async (runtime: R, context: Context, ticket: Ticket, round: number, reason: string, text: string) => {
+		const plan = await readText(join(ticket.run!, "plan.md"));
+		const spec = await readText(join(ticket.run!, "spec.md"));
+		const files = new Set([...plan.matchAll(/(?:^|[\s`])((?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]+)(?:`|\b)/g)].map((m) => m[1]!)).size;
+		const acs = [...spec.matchAll(/^\s*(?:[-*]\s*)?(AC-\d+)\b/gim)].length;
+		const answers = await askJev(text.slice(0, 40_000));
+		const complexity = typeof answers?.complexity?.score === "number" ? answers.complexity.score : (ticket.route?.complexity ?? null);
+		const consequence = typeof answers?.consequence?.noul === "number" ? answers.consequence.noul : (ticket.route?.consequence ?? null);
+		const routed = answers === null
+			? escalateRoute({ tier: ticket.route?.tier ?? "low", taskType: "coding", complexity: ticket.route?.complexity ?? 1, start: ticket.route?.start ?? 0, reason: "" }, reason)
+			: routeFor(config.tiers, { role: "coding", jevComplexity: complexity, consequence, files, repos: config.backends.length + 1, acs, round });
+		const jev = answers === null ? ticket.route?.jev ?? null : describe(answers);
+		await runtime.commit(async (tx) => {
+			await editTicket(tx, ticket.id, (t) => {
+				t.route = { ...(t.route ?? { start: 0, jev: null }), start: routed.start, jev, tier: routed.tier, taskType: routed.taskType, reason: `${reason}: ${routed.reason}`, complexity, consequence };
+				addEvent(t, { kind: "models", text: `Route after ${reason}: ${routed.tier} tier (${routed.reason})${answers === null ? ", escalated" : " (Jev asked again)"}` });
+			});
+			return undefined;
+		}, context);
+		await appendFile(join(ticket.run!, "route.log"), `${new Date().toISOString()} reroute (${reason}): ${jev ?? "no Jev"}, tier ${routed.tier} (${routed.taskType}, ${routed.reason}), start ${routed.start}\n`);
+	};
+	/** Parallel review lenses: N read-only reviewers write review-<round>-<lens>.md, merged into one review. */
+	const runLensReview = async (task: T, runtime: R, context: Context, round: number): Promise<boolean> => {
+		let ticket = await ticketOf(task, runtime, context);
+		const { worktree, run } = paths(ticket);
+		let lens = task.state.checkpoint.lensReviews ?? null;
+		if (lens === null || lens.round !== round) {
+			const coder = ticket.steps.findLast((s) => s.role === "code" && s.status === "done");
+			const avoid = coder === undefined ? null : family(parseModel(coder.model)!);
+			const created: { lens: string; conversationId: number; model: string; done: boolean; error: string | null; name: string }[] = [];
+			await runtime.commit(async (tx, current) => {
+				for (const lensName of config.reviewLenses) {
+					let picked = await pickModel({ lanes, models, role: "review", attempt: 1, avoidFamily: avoid, skip: () => null });
+					if (picked.model === null && avoid !== null) picked = await pickModel({ lanes, models, role: "review", attempt: 1, avoidFamily: null, skip: () => null });
+					const model = picked.model;
+					if (model === null) throw new Blocked(`no model left for review lens ${lensName}: ${picked.skipped.join("; ") || "no login"}`);
+					const conversation = await tx.createConversation({ ownership: { kind: "task", taskId: task.id } });
+					await configure(tx, conversation.id, { model, cwd: worktree, extensions: STEP_EXTENSIONS, tools: null, modelTools: null });
+					const name = `review-${round}-${lensName}-1`;
+					Object.assign(await tx.doc(StepDoc, conversation.id), { ticketId: ticket.id, name, role: "review", worktree, run, slot: ticket.slot ?? 0 });
+					const { sessionId } = await tx.doc(ProviderDoc, conversation.id);
+					const record: StepRecord = {
+						name, role: "review", round, attempt: 1, model: modelName(model), conversationId: conversation.id, taskId: task.id,
+						status: "running", started: Date.now(), ended: null, error: null, sessionId, pausedMs: 0, usage: null, headBefore: await head(worktree),
+						lane: chain(withOverrides(lanes, ticket.models), "review").map(modelName),
+					};
+					await editTicket(tx, ticket.id, (t) => {
+						t.steps.push(record);
+						addEvent(t, { kind: "step", step: name, text: `${name} (${lensName} lens) started on ${modelName(model)}` });
+					});
+					created.push({ lens: lensName, conversationId: conversation.id, model: modelName(model), done: false, error: null, name });
+				}
+				await editTicket(tx, ticket.id, (t) => { t.lensReviews = { round, items: created.map((x) => ({ ...x })) }; });
+				return { status: "running", checkpoint: { ...current.state.checkpoint, lensReviews: { round, items: created.map((x) => ({ ...x })) } } };
+			}, context);
+			lens = { round, items: created };
+			ticket = await ticketOf(task, runtime, context);
+		}
+		const pending = lens.items.filter((item) => !item.done);
+		if (pending.length > 0) {
+			const base = await buildPrompt({
+				here: config.here, role: "review", round, cid: ticket.cid, branch: ticket.branch!, base: config.base, run, worktree, pr: ticket.pr,
+				verifyCmd: config.verifyCmd, portBase: config.cellPortStart + (ticket.slot ?? 0) * config.cellPortSpan, portSpan: config.cellPortSpan,
+				repoSkillDirs: config.repoSkillDirs, skillsPath: config.skillsPath, lessons: await readLessons(config.stateDir, "review"), index: config.indexAuto, log: (line) => log(ticket, line),
+			});
+			await Promise.all(pending.map(async (item) => {
+				let error: string | null = null;
+				const handle = await runtime.conversation(item.conversationId as ConversationId, context);
+				if (handle === undefined) error = "the lens conversation is gone";
+				else {
+					const prompt = `${base.prompt}\n\nParallel review lens: ${item.lens}. Focus this review on ${item.lens} behaviour and risks. Write your review to RUN_DIR/review-${round}-${item.lens}.md (instead of review-${round}.md), ending with VERDICT: PASS or VERDICT: FIX. Do not write review-${round}.md or review-${round}.comments.json; the factory merges the lenses.`;
+					const submission = await handle.submit({ type: "input", content: prompt, requestId: `review-lens:${round}:${item.lens}` }, context);
+					let timer: ReturnType<typeof setTimeout> | undefined;
+					const timeout = new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), config.agentTimeoutMs)));
+					const settled = await Promise.race([submission.wait(context), timeout]).finally(() => clearTimeout(timer));
+					if (settled === "timeout") { await handle.abort(context).catch(() => undefined); error = `timed out after ${Math.round(config.agentTimeoutMs / 1000)}s`; }
+					else if (settled.status !== "done") error = settled.reason ?? "failed";
+				}
+				const usage = sumUsage(await runtime.snapshot(UsageDoc, item.conversationId as ConversationId, context).catch(() => undefined));
+				const headAfter = await head(worktree).catch(() => undefined);
+				await runtime.commit(async (tx) => {
+					await editTicket(tx, ticket.id, (t) => {
+						const record = t.steps.find((s) => s.name === item.name);
+						if (record !== undefined) Object.assign(record, { status: error === null ? "done" : "failed", ended: Date.now(), error, usage, ...(headAfter !== undefined ? { headAfter } : {}) });
+						addEvent(t, { kind: "step", step: item.name, level: error === null ? "info" : "error", text: `${item.name} (${item.lens} lens) ${error === null ? "done" : `failed: ${error}`}${usageText(usage)}` });
+						const lr = t.lensReviews;
+						const row = lr?.round === round ? lr.items.find((x) => x.lens === item.lens) : undefined;
+						if (row !== undefined) { row.done = true; row.error = error; }
+					});
+					return undefined;
+				}, context);
+				item.done = true;
+				item.error = error;
+			}));
+		}
+		const latest = (await ticketOf(task, runtime, context)).lensReviews;
+		const failed = latest?.round === round ? latest.items.find((x) => x.error !== null) : undefined;
+		if (failed !== undefined) throw new Blocked(`review lens ${failed.lens} failed: ${failed.error}`);
+		const reviews = [];
+		for (const item of config.reviewLenses) {
+			const text = await readText(join(run, `review-${round}-${item}.md`));
+			if (text.trim() === "") throw new Blocked(`review lens ${item} wrote no review-${round}-${item}.md`);
+			reviews.push({ lens: item, text });
+		}
+		await writeFile(join(run, `review-${round}.md`), mergeLensReviews(round, reviews));
+		await writeFile(join(run, `review-${round}.comments.json`), "[]");
+		await note(runtime, context, ticket.id, { kind: "review", text: `Parallel review (${config.reviewLenses.join(", ")}): merged into review-${round}.md` });
+		return true;
+
+	};
+	/**
+	 * Coder/fixer changed files outside the plan's claims: extend the claim, or block when another
+	 * active ticket owns the area (no silent editing of someone else's area).
+	 */
+	const updateClaimsFromChanges = async (runtime: R, context: Context, ticket: Ticket, label: string, exclude: readonly string[] = []) => {
+		const claims = ticket.claims?.claims ?? [];
+		if (claims.length === 0) return;
+		const changed = (await gitOk(ticket.worktree!, "diff", "--name-only", "refs/remotes/origin/" + config.base + "...HEAD")).split("\n").filter((file) => file !== "" && !exclude.includes(file));
+		const repo = claims[0]!.repo;
+		const extra = changed.filter((file) => !claims.some((c) => c.paths.some((p) => pathConflict(file, p))));
+		if (extra.length === 0) return;
+		let conflicts: ReturnType<typeof findClaimConflicts> = [];
+		let added: string[] = [];
+		await runtime.commit(async (tx) => {
+			const doc = await tx.doc(ClaimsDoc);
+			const proposed = { repo, paths: extra };
+			conflicts = findClaimConflicts(doc.entries, ticket.id, [proposed]);
+			if (conflicts.length > 0) return undefined;
+			added = extendClaims(doc, ticket.id, ticket.cid, repo, extra);
+			if (added.length > 0) {
+				await editTicket(tx, ticket.id, (t) => {
+					const claim = t.claims?.claims.find((c) => c.repo === repo);
+					if (claim !== undefined) claim.paths = [...claim.paths, ...added];
+					addEvent(t, { kind: "claim", text: `${label} claim updated: +${added.join(", ")}` });
+				});
+			}
+			return undefined;
+		}, context);
+		if (conflicts.length > 0) {
+			throw new Blocked(`claim conflict: ${label} changed ${extra.join(", ")} claimed by ${conflicts.map((c) => `${c.cid} (${c.repo}:${c.path ?? c.symbol ?? ""})`).join("; ")}: update the plan/claims or ask for arbitration`);
+		}
+		if (added.length > 0) log(ticket, `${label} claim updated: +${added.join(", ")}`);
+
+	};
 	type Handler = (task: T, runtime: R, context: Context) => Promise<void>;
 	const phases: Record<Phase, Handler> = {
 		start: async (task, runtime, context) => {
@@ -1005,18 +1374,25 @@ export function createPipeline(deps: PipelineDeps) {
 			const polls = task.state.checkpoint.polls;
 			if (polls === 0 && ticket.route == null) {
 				const answers = await askJev(`${ticket.title}\n\n${await readText(join(ticket.run!, "ticket.md"))}`);
-				const start = startIndex(answers);
+				const jev = answers === null ? null : describe(answers);
+				const complexity = typeof answers?.complexity?.score === "number" ? answers.complexity.score : null;
+				const consequence = typeof answers?.consequence?.noul === "number" ? answers.consequence.noul : null;
+				const family = typeof answers?.family?.choice === "string" ? answers.family.choice : null;
+				const kind = family === "debug" ? "bug" : family === "chore" ? "chore" : family === "plan" || family === "implement" ? "feature" : null;
+				const routed = routeFor(config.tiers, { role: "spec", jevComplexity: complexity, consequence, files: 0, repos: config.backends.length + 1, acs: 0 });
+				const start = answers === null ? 0 : routed.start;
 				const planned = await plannedModels({ lanes, models, overrides: ticket.models, start });
 				const list = planned.map((p) => `${p.role} ${p.model ?? "none"}${p.source === "you" ? " (yours)" : ""}`).join(", ");
-				const jev = answers === null ? null : describe(answers);
 				await runtime.commit(async (tx) => {
 					await editTicket(tx, ticket.id, (t) => {
-						t.route = { start, jev };
+						t.route = { start, jev, tier: routed.tier, taskType: routed.taskType, reason: routed.reason, family, consequence, complexity };
+						if (kind !== null) t.type = kind;
 						addEvent(t, { kind: "models", text: `${jev === null ? "Default models (no Jev)" : `Jev: ${jev}, so each chain starts at entry ${start}`}. ${list}` });
 					});
+					await addDecisionOnce(tx, { ticket: ticket.id, run: ticket.run, step: null, phase: "models", actor: "factory", kind: "route", decision: `start ${start}`, summary: `${jev === null ? "No Jev" : `Jev: ${jev}`}, start ${start}: ${list}`, evidence: { file: "route.log" } }, `route:${ticket.id}`);
 					return undefined;
 				}, context);
-				await appendFile(join(ticket.run!, "route.log"), `${new Date().toISOString()} models: ${jev ?? "no Jev"}, start ${start}: ${list}\n`);
+				await appendFile(join(ticket.run!, "route.log"), `${new Date().toISOString()} models: ${jev ?? "no Jev"}, tier ${routed.tier} (${routed.taskType}, ${routed.reason}), start ${start}: ${list}\n`);
 				ticket = await ticketOf(task, runtime, context);
 			}
 			if (ticket.pickModels === true && ticket.modelsChosen !== true) {
@@ -1038,6 +1414,18 @@ export function createPipeline(deps: PipelineDeps) {
 			// Fresh: cut again from the base. If this phase runs twice (a crash before its checkpoint),
 			// nothing has happened in the new worktree yet, so cutting it again is harmless.
 			const how = await prepareWorktree(config.repo, config.base, ticket.branch!, ticket.worktree!, task.input.fresh);
+			const baseSha = (await git(config.repo, "rev-parse", "--verify", `refs/remotes/origin/${config.base}`)).stdout.trim();
+			let warmKey: string | null = null;
+			if (config.warmSetup && how === "new") {
+				const seed = await seedWorktreeFromWarm(config, ticket.worktree!, (line) => log(ticket, line));
+				if (seed !== null) {
+					warmKey = seed.key;
+					await note(runtime, context, ticket.id, { kind: "setup", text: `Warm base ${seed.key.slice(0, 10)} seeded this worktree: SETUP_CMD will be skipped` });
+				} else {
+					await note(runtime, context, ticket.id, { kind: "setup", level: "warn", text: "Warm base not used: normal SETUP_CMD will run" });
+				}
+			}
+
 			// Each backend repo on the same branch. One that cannot be cloned (no access, a typo) is skipped
 			// and said: a ticket that needs only REPO still runs.
 			const caches: string[] = [];
@@ -1055,10 +1443,12 @@ export function createPipeline(deps: PipelineDeps) {
 			if (name !== null) {
 				// Backend worktrees and their clones, at the same paths inside (their .git files point into the clones).
 				const backendMounts = caches.length === 0 ? [] : [backendsDir(ticket.worktree!), ...caches].flatMap((dir) => ["-v", `${dir}:${dir}`]);
+				const egress = await prepareEgress(config, ticket.cid, (line) => log(ticket, line));
 				await ensureContainer({
 					name, image: config.sandboxImage, worktree: ticket.worktree!, run: ticket.run!,
 					gitDir: await gitOk(config.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"),
 					cacheVolume: config.cacheVolume, extraArgs: [...backendMounts, ...config.sandboxArgs],
+					...(egress ? { network: egress.network, env: egress.env } : {}),
 					index: { dir: config.indexDir, scope: indexScope(ticket.cid) },
 				});
 			}
@@ -1079,21 +1469,114 @@ export function createPipeline(deps: PipelineDeps) {
 				// A worktree that is new or attached again lost what SETUP_CMD installed (node_modules, say):
 				// the resumed phase needs it, so the setup runs again before the jump.
 				if (how !== "kept" && config.setupCmd && resume.setupDone) {
-					await note(runtime, context, ticket.id, { kind: "run", text: `The worktree is ${how} again: SETUP_CMD runs again before the run continues` });
-					const code = await exec(ticket, config.setupCmd, "setup.log", context);
-					if (code !== 0) throw new Blocked(`SETUP_CMD failed (exit ${code}), see setup.log`);
+					if (warmKey !== null) {
+						await note(runtime, context, ticket.id, { kind: "run", text: `The worktree is ${how} again: warmed from ${warmKey.slice(0, 10)}, so SETUP_CMD is skipped` });
+					} else {
+						await note(runtime, context, ticket.id, { kind: "run", text: `The worktree is ${how} again: SETUP_CMD runs again before the run continues` });
+						const code = await exec(ticket, config.setupCmd, "setup.log", context);
+						if (code !== 0) throw new Blocked(`SETUP_CMD failed (exit ${code}), see setup.log`);
+					}
 				}
 				log(ticket, `continues at ${resume.phase} (round ${resume.round}), where the last run stopped`);
 				await note(runtime, context, ticket.id, { kind: "run", text: `Continues at "${label(resume.phase)}", where the last run stopped` });
-				await advance(task, runtime, context, { ...resume, step: null, stepHead: null, polls: 0, freshDone: true });
+				await advance(task, runtime, context, { ...resume, step: null, stepHead: null, polls: 0, freshDone: true, ...(how === "kept" ? {} : { warmSeed: warmKey }) }, (t) => {
+					if (how !== "kept" && baseSha !== "") {
+						t.baseSha = baseSha;
+						t.checkedBaseSha = baseSha;
+					}
+				});
 				return;
 			}
 			const build = task.input.build || ticket.approved !== null;
 			if (build && !(await exists(join(ticket.run!, "spec.md")))) throw new Blocked("no spec.md in the run folder: run the spec stage first");
-			await advance(task, runtime, context, { phase: build ? "setup" : "spec", polls: 0 });
+			await advance(task, runtime, context, { phase: build ? "setup" : config.triage ? "triage" : "spec", polls: 0, warmSeed: warmKey }, (t) => {
+				if (baseSha !== "") {
+					t.baseSha = baseSha;
+					t.checkedBaseSha = baseSha;
+				}
+			});
+		},
+		triage: async (task, runtime, context) => {
+			let ticket = await ticketOf(task, runtime, context);
+			const skipTriage = !config.triage || ticket.source?.kind === "sentry" || ticket.type === "chore" || ticket.trigger?.kind === "chore";
+			if (skipTriage && ticket.triage?.accepted == null) {
+				await advance(task, runtime, context, { phase: "spec", step: null, polls: 0 }, (t) => {
+					if (config.triage && ticket.source?.kind !== "sentry") addEvent(t, { kind: "triage", text: `Triage skipped (${ticket.type === "chore" || ticket.trigger?.kind === "chore" ? "chore ticket" : "no triage needed"})` });
+				});
+				return;
+			}
+			if (ticket.triage?.accepted != null) {
+				if (ticket.slot === null) {
+					await advance(task, runtime, context, { phase: "admit", polls: 0 });
+					return;
+				}
+				await advance(task, runtime, context, { phase: "spec", step: null, polls: 0 });
+				return;
+			}
+			if (!(await runAgent(task, runtime, context, "triage", 1))) return;
+			ticket = await ticketOf(task, runtime, context);
+			const report = await readText(join(ticket.run!, "triage.md"));
+			if (report.trim() === "") throw new Blocked("triage agent wrote no triage.md");
+			await readOnly(ticket, task.state.checkpoint.stepHead, "triage agent");
+			const status = lastLine(report) === "STATUS: NEEDS_INPUT" ? "NEEDS_INPUT" : "READY";
+			const declared = /^Type:\s*(bug|feature|chore)\b/im.exec(report)?.[1]?.toLowerCase() as "bug" | "feature" | "chore" | undefined;
+			const type = declared ?? ticket.type ?? null;
+			const risk = /^Risk:\s*(.+)$/im.exec(report)?.[1]?.trim() ?? null;
+			if (status === "NEEDS_INPUT") {
+				await commentOnce(runtime, context, ticket, "triage-needs-input", `Triage needs input before coding:\n\n${report}`, true);
+				await setStatus(runtime, context, ticket, config.statuses.blocked);
+				await finish(task, runtime, context, { outcome: "needs_input", pr: null, reason: "triage needs answers" }, (t) => {
+					Object.assign(t, { type, state: "blocked", blocked: "triage has open questions: answer them in the ticket, then run it again", phase: "triage" });
+					t.triage = { status, type, risk, accepted: null };
+				});
+				return;
+			}
+			const auto = ticket.triageAutoAccept === true || config.triageAutoAccept;
+			if (ticket.triage?.accepted == null && auto) {
+				await runtime.commit(async (tx) => {
+					await editTicket(tx, ticket.id, (t) => {
+						t.triage = { status: "READY", type, risk, accepted: { at: Date.now(), by: "auto" } };
+						t.type = type;
+						addEvent(t, { kind: "triage", text: "Triage accepted automatically (TRIAGE_AUTO_ACCEPT)" });
+					});
+					return undefined;
+				}, context);
+				ticket = await ticketOf(task, runtime, context);
+			}
+			if (ticket.triage?.accepted == null) {
+				await releaseSlot(runtime, context, ticket);
+				await advance(task, runtime, context, { polls: task.state.checkpoint.polls + 1 }, (t) => {
+					t.state = "waiting_triage";
+					t.triage = { status: "READY", type, risk, accepted: null };
+					addEvent(t, { kind: "triage", text: `Triage READY (${type ?? "untyped"}): accept it to start the spec` });
+				});
+				await nap(gatePollMs, runtime.signal, ticket.id);
+				return;
+			}
+			await advance(task, runtime, context, { phase: ticket.slot === null ? "admit" : "spec", step: null, polls: 0 }, (t) => {
+				t.type = type;
+				t.triage = { status: "READY", type, risk, accepted: t.triage?.accepted ?? null };
+			});
+
+
 		},
 		spec: async (task, runtime, context) => {
 			const before = await ticketOf(task, runtime, context);
+			if (config.mcp.enabled && config.mcp.servers.length > 0 && !(await exists(join(before.run!, "context", ".done")))) {
+				await mkdir(join(before.run!, "context"), { recursive: true });
+				const mcp = await fetchMcpContext({
+					config, cid: before.cid, title: before.title, ticketMd: await readText(join(before.run!, "ticket.md")), run: before.run!,
+					onEvent: (e) => note(runtime, context, before.id, { kind: "mcp", level: e.level, text: e.text }),
+					log: (line) => log(before, line),
+				}).catch((error) => {
+					log(before, `MCP context: ${message(error)}`);
+					return { used: [], skipped: ["error"] };
+				});
+				await writeFile(join(before.run!, "context", ".done"), `${Date.now()}\n`);
+				if (mcp.used.length > 0 || mcp.skipped.length > 0) {
+					await note(runtime, context, before.id, { kind: "mcp", level: mcp.used.length > 0 ? "info" : "warn", text: `MCP context: ${mcp.used.length} source(s) fetched${mcp.used.length > 0 ? ` (${mcp.used.map((u) => u.server).join(", ")})` : ""}${mcp.skipped.length > 0 ? `, ${mcp.skipped.length} skipped` : ""}` });
+				}
+			}
 			if (config.repos.length > 0) {
 				try {
 					const { run, worktree } = paths(before);
@@ -1109,11 +1592,12 @@ export function createPipeline(deps: PipelineDeps) {
 			await readOnly(ticket, task.state.checkpoint.stepHead, "spec writer");
 			const spec = await readText(join(ticket.run!, "spec.md"));
 			if (spec.trim() === "") throw new Blocked("spec writer wrote no spec.md");
+			const report = await requireHandoff(task, runtime, context, "spec", 1, stepFor(ticket, "spec", 1)!);
 			const questionsText = await readText(join(ticket.run!, "questions.json")).catch(() => "");
 			const parsedQuestions = parseQuestions(questionsText);
 			if (!parsedQuestions.ok) throw new Blocked(`questions.json is invalid: ${parsedQuestions.faults.join("; ")}`);
 			const questions = parsedQuestions.questions;
-			const status = lastLine(spec) === "STATUS: NEEDS_INPUT" || questions.length > 0 ? "NEEDS_INPUT" : "READY";
+			const status = lastLine(spec) === "STATUS: NEEDS_INPUT" || questions.length > 0 || report.status === "NEEDS_INPUT" ? "NEEDS_INPUT" : "READY";
 			if (status === "NEEDS_INPUT") {
 				const asked = questions.length > 0 ? `\n\nQuestions:\n${questions.map((q) => `- ${q.id}: ${q.question} (${q.options.map((o) => `${o.key}=${o.label}`).join(", ")}${q.allowOther ? ", or other" : ""})`).join("\n")}` : "";
 				await commentOnce(runtime, context, ticket, "needs-input", `Spec needs input before coding:\n\n${spec}${asked}`, true);
@@ -1133,34 +1617,66 @@ export function createPipeline(deps: PipelineDeps) {
 			await steCheck(runtime, context, ticket, "plan.md", latestDone(ticket, "plan")!, "plan");
 			await readOnly(ticket, task.state.checkpoint.stepHead, "planner");
 			if ((await readText(join(ticket.run!, "plan.md"))).trim() === "") throw new Blocked("planner wrote no plan.md");
-			await advance(task, runtime, context, { phase: "post-spec", step: null });
+			await requireHandoff(task, runtime, context, "plan", 1, stepFor(ticket, "plan", 1)!);
+			const parsedClaims = parseClaims(await readText(join(ticket.run!, "claims.json")), "claims.json");
+			if (parsedClaims !== null && !parsedClaims.ok) throw new Blocked(`planner claims.json is not valid: ${parsedClaims.faults.join("; ")}`);
+			const claims = parsedClaims?.ok ? parsedClaims.claims : null;
+			const parsedGraph = parseTaskGraph(await readText(join(ticket.run!, "task-graph.json")));
+			if (parsedGraph !== null && !parsedGraph.ok) throw new Blocked(`planner task-graph.json is not valid: ${parsedGraph.faults.join("; ")}`);
+			const specText = await readText(join(ticket.run!, "spec.md"));
+			const acIds = [...specText.matchAll(/^\s*(?:[-*]\s*)?(AC-\d+)\b/gim)].map((m) => m[1]!);
+			const graph = parsedGraph?.ok ? parsedGraph.graph : null;
+			if (graph !== null && acIds.length > 0) {
+				const faults = validateTaskGraph(graph, acIds);
+				if (faults.length > 0) throw new Blocked(`planner task-graph.json is not valid: ${faults.join("; ")}`);
+			}
+			await advance(task, runtime, context, { phase: "post-spec", step: null }, (t) => {
+				t.claims = claims === null ? null : { claims };
+				if (claims !== null) addEvent(t, { kind: "claim", text: `Planned claims: ${claims.length} repo(s), ${claims.reduce((n, c) => n + c.paths.length, 0)} path(s) (claims.json)` });
+				t.taskGraph = graph === null ? null : { tasks: graph.tasks.map((x) => ({ id: x.id, title: x.title, acIds: [...x.acIds], files: [...x.files], ...(x.dependencies ? { dependencies: [...x.dependencies] } : {}), ...(x.doneCheck ? { doneCheck: x.doneCheck } : {}), ...(x.testFiles ? { testFiles: [...x.testFiles] } : {}), ...(x.repos ? { repos: [...x.repos] } : {}) })) };
+				if (graph !== null) addEvent(t, { kind: "subtask", text: `Task graph: ${graph.tasks.length} task(s) (task-graph.json)` });
+			});
 		},
 		"post-spec": async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
 			const spec = await readText(join(ticket.run!, "spec.md"));
 			const plan = await readText(join(ticket.run!, "plan.md"));
+			const estimate = estimateTicket({ ticket, plan, spec, lanes });
+			const wantGate = (task.input.gate || ticket.autoApprove === true || (ticket.route?.consequence ?? 0) > 0.7) && ticket.trigger?.kind !== "chore";
+			const overBudget = (() => {
+				const limit = ticket.budgetUsd ?? config.ticketBudgetUsd;
+				if (limit <= 0) return false;
+				return ticketUsage(ticket).cost + estimate.costMax > limit;
+			})();
+			const estimateText = `Spec ready. Estimated cost ${usd(estimate.costMin)} to ${usd(estimate.costMax)} (${estimate.tokensMin}-${estimate.tokensMax} tokens, ~${estimate.checkSeconds}s checks) for ${estimate.reason}.`;
 			// With the gate, the versions you approve are attached (setup); without it, these are final.
-			if (!task.input.gate) {
+			if (!wantGate) {
 				await attachOnce(runtime, context, ticket, "spec.md", spec);
 				await attachOnce(runtime, context, ticket, "plan.md", plan);
 			}
 			await commentOnce(runtime, context, ticket, "spec", `SPEC\n\n${spec}\n\nPLAN\n\n${plan}`);
-			if (task.input.gate) {
+			if (wantGate || overBudget) {
 				await setStatus(runtime, context, ticket, config.statuses.specReview);
 				await advance(task, runtime, context, { phase: "gate", polls: 0 }, (t) => {
 					t.state = "waiting_approval";
+					t.estimate = estimate;
+					addEvent(t, { kind: "budget", text: estimateText });
+					if (overBudget) addEvent(t, { kind: "budget", level: "warn", text: `Estimated cost exceeds the ticket budget (${usd(t.budgetUsd ?? config.ticketBudgetUsd)}; spent ${usd(ticketUsage(t).cost)}): waiting for a person` });
 				});
 			} else {
 				await setStatus(runtime, context, ticket, config.statuses.approved);
-				await advance(task, runtime, context, { phase: "setup", polls: 0 });
+				await advance(task, runtime, context, { phase: "claims", polls: 0 }, (t) => {
+					t.estimate = estimate;
+					addEvent(t, { kind: "budget", text: estimateText });
+				});
 			}
 		},
 		gate: async (task, runtime, context) => {
 			// Waits durably for you: Approve on the dashboard (`ff approve`), or move the ticket to S_APPROVED.
 			// With auto-approve on, it approves itself.
 			let ticket = await ticketOf(task, runtime, context);
-			// The gate waits for a person: the cell goes back to the queue, so other tickets run.
-			await releaseSlot(runtime, context, ticket);
+			// The gate waits for a person: the cell goes back to the queue while it waits.
+			if (ticket.approved === null) await releaseSlot(runtime, context, ticket);
 			const polls = task.state.checkpoint.polls;
 			// A change you asked for on the spec or the plan comes before your approval.
 			const pending = (ticket.revisions ?? []).find((r) => r.status === "queued" || r.status === "running");
@@ -1169,12 +1685,15 @@ export function createPipeline(deps: PipelineDeps) {
 				await advance(task, runtime, context, { polls: polls + 1 });
 				return;
 			}
-			if (ticket.approved === null && ticket.autoApprove === true) {
+			if (ticket.approved === null && ticket.autoApprove === true && !budgetOverEstimate(ticket)) {
 				await runtime.commit(async (tx) => {
+					let at = Date.now();
 					await editTicket(tx, ticket.id, (t) => {
-						t.approved ??= { at: Date.now(), note: "" };
+						t.approved ??= { at, note: "" };
+						at = t.approved.at;
 						addEvent(t, { kind: "gate", text: "Spec approved automatically (auto-approve is on)" });
 					});
+					await addDecisionOnce(tx, { ticket: ticket.id, run: ticket.run, step: null, phase: "gate", actor: "factory", kind: "approve", decision: "approved", summary: "Spec approved automatically (auto-approve)", evidence: { file: "spec.md" } }, `approve:${ticket.id}:${at}`);
 					return undefined;
 				}, context);
 				ticket = await ticketOf(task, runtime, context);
@@ -1183,10 +1702,13 @@ export function createPipeline(deps: PipelineDeps) {
 				const status = await tracker.info(ticket.id).then((i) => i.status, () => "");
 				if (status.toLowerCase() === config.statuses.approved.toLowerCase()) {
 					await runtime.commit(async (tx) => {
+						let at = Date.now();
 						await editTicket(tx, ticket.id, (t) => {
-							t.approved ??= { at: Date.now(), note: "" };
+							t.approved ??= { at, note: "" };
+							at = t.approved.at;
 							addEvent(t, { kind: "gate", text: `Spec approved: the ticket was moved to ${config.statuses.approved}` });
 						});
+						await addDecisionOnce(tx, { ticket: ticket.id, run: ticket.run, step: null, phase: "gate", actor: "tracker", kind: "approve", decision: "approved", summary: `Ticket moved to ${config.statuses.approved}`, evidence: { file: "spec.md" } }, `approve:${ticket.id}:${at}`);
 						return undefined;
 					}, context);
 					ticket = await ticketOf(task, runtime, context);
@@ -1197,6 +1719,7 @@ export function createPipeline(deps: PipelineDeps) {
 				await nap(gatePollMs, runtime.signal, ticket.id);
 				return;
 			}
+			await commentOnce(runtime, context, ticket, "gate-approved", `Spec approved; building now.${ticket.approved.note ? `\n\nNote: ${ticket.approved.note}` : ""}`);
 			// Your comments go to the coder: fetch them again.
 			const { ticket: md, comments } = await tracker.fetch(ticket.id);
 			await writeFile(join(ticket.run!, "ticket.md"), md);
@@ -1205,9 +1728,44 @@ export function createPipeline(deps: PipelineDeps) {
 			await applyApprovalNote(runtime, context, ticket);
 			await setStatus(runtime, context, ticket, config.statuses.working);
 			// It held no cell while it waited: take one again, then the build goes on from setup.
-			await advance(task, runtime, context, { phase: ticket.slot === null ? "admit" : "setup", polls: 0 }, (t) => {
+			await advance(task, runtime, context, { phase: ticket.slot === null ? "admit" : "claims", polls: 0 }, (t) => {
 				t.state = "running";
 			});
+		},
+		claims: async (task, runtime, context) => {
+			const ticket = await ticketOf(task, runtime, context);
+			const claims = ticket.claims?.claims ?? [];
+			if (claims.length === 0) {
+				await advance(task, runtime, context, { phase: ticket.slot === null ? "admit" : "setup", step: null, polls: 0 });
+				return;
+			}
+			const mode = ticket.claimsMode ?? config.claimsMode;
+			const polls = task.state.checkpoint.polls;
+			let conflicts: ReturnType<typeof findClaimConflicts> = [];
+			let already = Boolean(ticket.claimsActive);
+			await runtime.commit(async (tx) => {
+				const doc = await tx.doc(ClaimsDoc);
+				conflicts = findClaimConflicts(doc.entries, ticket.id, claims);
+				already = Object.values(doc.entries).some((e) => e.ticketId === ticket.id);
+				if (conflicts.length > 0 && mode === "wait") return undefined;
+				if (!already || conflicts.length > 0) registerClaims(tx, doc, ticket.id, ticket.cid, claims);
+				if (!already) await editTicket(tx, ticket.id, (t) => {
+					t.claimsActive = true;
+					addEvent(t, conflicts.length === 0
+						? { kind: "claim", text: `Claims registered: ${claims.length} repo(s), ${claims.reduce((n, c) => n + c.paths.length, 0)} path(s)` }
+						: { kind: "claim", level: "warn", text: `Claim overlap with ${conflicts.map((c) => c.cid).join(", ")} (${conflicts.map((c) => `${c.repo}:${c.path ?? c.symbol ?? ""}`).slice(0, 4).join("; ")}): proceeding with warning (CLAIMS=warn)` });
+				});
+				return undefined;
+			}, context);
+			if (conflicts.length > 0 && mode === "wait") {
+				if (polls === 0) {
+					await note(runtime, context, ticket.id, { kind: "claim", level: "warn", text: `Waiting for claim: ${conflicts.map((c) => `${c.cid} (${c.repo}:${c.path ?? c.symbol ?? ""})`).slice(0, 4).join("; ")}` });
+				}
+				await advance(task, runtime, context, { polls: polls + 1 });
+				await nap(gatePollMs, runtime.signal, ticket.id);
+				return;
+			}
+			await advance(task, runtime, context, { phase: "setup", step: null, polls: 0 });
 		},
 		setup: async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
@@ -1224,14 +1782,19 @@ export function createPipeline(deps: PipelineDeps) {
 				}, context);
 			}
 			if (config.setupCmd && !task.state.checkpoint.setupDone) {
-				const code = await exec(ticket, config.setupCmd, "setup.log", context);
-				if (code !== 0) throw new Blocked(`SETUP_CMD failed (exit ${code}), see setup.log`);
+				const warmSeed = task.state.checkpoint.warmSeed ?? null;
+				if (warmSeed !== null) {
+					await note(runtime, context, ticket.id, { kind: "setup", text: `SETUP_CMD skipped: warm base ${warmSeed.slice(0, 10)} seeded this worktree` });
+				} else {
+					const code = await exec(ticket, config.setupCmd, "setup.log", context);
+					if (code !== 0) throw new Blocked(`SETUP_CMD failed (exit ${code}), see setup.log`);
+				}
 			}
 			await advance(task, runtime, context, { phase: "verify-base", setupDone: true });
 		},
 		"verify-base": async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
-			const { ok, killed, tail, retried } = await verify(ticket, 1, false, context, "verify-1.log", 1);
+			const { ok, killed, tail, retried, ms: baseMs } = await verify(ticket, 1, false, context, "verify-1.log", 1, false);
 			// Killed (out of memory): the coordinator finds a way to run the same check that fits.
 			if (killed && (await canRepair(task, "verify-base"))) {
 				throw new Repairable("killed", `VERIFY_CMD was killed on ${config.base} (out of memory or SIGKILL)`, `$ ${await verifyCommand()}\n${tail}`);
@@ -1241,7 +1804,7 @@ export function createPipeline(deps: PipelineDeps) {
 			if (red) log(ticket, `origin/${config.base} already fails VERIFY_CMD twice (verify-1.log): the verify gate will report, not block`);
 			await advance(task, runtime, context, { phase: "test", baselineRed: red }, (t) => {
 				if (!config.verifyCmd) return;
-				t.verify.push({ round: 1, ok, log: "verify-1.log" });
+				t.verify.push({ round: 1, ok, log: "verify-1.log", ms: baseMs });
 				addEvent(t, ok ? { kind: "verify", text: retried ? `VERIFY_CMD failed once on ${config.base} and passed on the second run (verify-1.log): the gate stays on` : `VERIFY_CMD passes on ${config.base}` }
 					: killed ? { kind: "verify", level: "warn", text: `VERIFY_CMD was killed on ${config.base} (out of memory or SIGKILL, verify-1.log): no result, so the gate stays on. To fix: ${KILLED_HELP}` }
 					: { kind: "verify", level: "warn", text: `${config.base} already fails VERIFY_CMD (verify-1.log): the verify gate will report, not block` });
@@ -1251,13 +1814,15 @@ export function createPipeline(deps: PipelineDeps) {
 			if (!(await runAgent(task, runtime, context, "test", 1))) return;
 			const ticket = await ticketOf(task, runtime, context);
 			if ((await readText(join(ticket.run!, "tests.md"))).trim() === "") throw new Blocked("test writer wrote no tests.md");
+			await requireHandoff(task, runtime, context, "test", 1, stepFor(ticket, "test", 1)!);
 			await onBranch(ticket, "test writer");
 			// An uncommitted test is not frozen, and the coder sees it as its own work.
 			const dirty = await dirtyFiles(ticket.worktree!);
 			if (dirty.length > 0) throw new Blocked(`test writer left changes that are not committed: ${dirty.slice(0, 10).join(", ")}`);
 			const plan = await readText(join(ticket.run!, "plan.md"));
+			const planReport = latestHandoff(ticket, "plan");
 			// The new tests must be red: a test that already passes proves nothing about the spec.
-			const command = planTestCmd(plan);
+			const command = planReport !== null && typeof planReport.testCmd === "string" ? planReport.testCmd : planTestCmd(plan);
 			if (command === "") {
 				await note(runtime, context, ticket.id, { kind: "test", level: "warn", text: "plan.md has no TEST_CMD line: the factory cannot check that the new tests are red" });
 			} else {
@@ -1269,12 +1834,57 @@ export function createPipeline(deps: PipelineDeps) {
 			// Only the test files are frozen: a config or a helper the test writer changed stays free for the coder.
 			const frozen = await freezeTests(ticket.worktree!, config.base, plan);
 			await writeFile(join(ticket.run!, "test-files.sha256"), Object.entries(frozen).map(([f, h]) => `${h} ${f}\n`).join(""));
-			await advance(task, runtime, context, { phase: "code", step: null, round: 1, frozen });
+			const runSubs = shouldDecompose(config.subagents, ticket.taskGraph ?? null, ticket.route?.complexity ?? 0, ticket.route?.consequence ?? null);
+			await advance(task, runtime, context, { phase: runSubs ? "subtasks" : "code", step: null, round: 1, frozen, ...(runSubs ? { subtasks: { index: 0, done: [] } } : {}) });
+		},
+		subtasks: async (task, runtime, context) => {
+			const ticket = await ticketOf(task, runtime, context);
+			const tasks = ticket.taskGraph?.tasks ?? [];
+			const sub = task.state.checkpoint.subtasks ?? { index: 0, done: [] };
+			if (tasks.length === 0 || sub.index >= tasks.length) {
+				await advance(task, runtime, context, { phase: "verify-code", step: null });
+				return;
+			}
+			const tdef = tasks[sub.index]!;
+			const round = 100 + sub.index;
+			const extra = [
+				`Sub-task ${sub.index + 1}/${tasks.length} (${tdef.id}): ${tdef.title}`,
+				`Acceptance criteria: ${tdef.acIds.join(", ")}`,
+				`Owned write paths (do not edit any other file): ${tdef.files.join(", ")}`,
+				...(tdef.testFiles?.length ? [`Owned tests: ${tdef.testFiles.join(", ")}`] : []),
+				...(tdef.doneCheck ? [`Done check: ${tdef.doneCheck}`] : []),
+				"Implement only this sub-task and commit it. Reply with one short line when done.",
+			].join("\n");
+			if (!(await runAgent(task, runtime, context, "code", round, extra))) return;
+			const after = await ticketOf(task, runtime, context);
+			const blocked = await readText(join(after.run!, "blocked.md"));
+			if (blocked.trim() !== "") throw new Repairable("blocked", `sub-task ${tdef.id} blocked: ${blocked.slice(0, 1500)}`, blocked);
+			await onBranch(after, `sub-task ${tdef.id}`);
+			await keptTests(after, task.state.checkpoint.frozen, `sub-task ${tdef.id}`);
+			const step = after.steps.findLast((s) => s.role === "code" && s.round === round && s.status === "done");
+			const owned = [...tdef.files, ...(tdef.testFiles ?? [])];
+			if (step?.headBefore !== undefined && step.headAfter !== undefined) {
+				const changed = (await git(after.worktree!, "diff", "--name-only", step.headBefore, step.headAfter)).stdout.split("\n").filter(Boolean);
+				const outside = changed.filter((file) => !ownsPath(owned, file));
+				if (outside.length > 0) throw new Blocked(`sub-task ${tdef.id} changed files outside its ownership: ${outside.join(", ")}: revise task-graph.json`);
+			}
+			const check = tdef.doneCheck ?? config.verifyCmd;
+			if (check !== "") {
+				const code = await exec(after, check, `subtask-${tdef.id}.log`, context);
+				if (code !== 0) {
+					const tail = (await readText(join(after.run!, `subtask-${tdef.id}.log`))).split("\n").slice(-80).join("\n");
+					throw new Repairable("verify", `sub-task ${tdef.id} done check failed (exit ${code}, subtask-${tdef.id}.log)`, `$ ${check}\n${tail}`);
+				}
+			}
+			await advance(task, runtime, context, { subtasks: { index: sub.index + 1, done: [...sub.done, tdef.id] }, step: null }, (t) => {
+				addEvent(t, { kind: "subtask", text: `Sub-task ${tdef.id} done (${sub.index + 1}/${tasks.length}): ${tdef.title}` });
+			});
 		},
 		code: async (task, runtime, context) => {
 			const round = task.state.checkpoint.round;
 			if (!(await runAgent(task, runtime, context, "code", round))) return;
 			const ticket = await ticketOf(task, runtime, context);
+			await requireHandoff(task, runtime, context, "code", round, stepFor(ticket, "code", round)!);
 			const blocked = await readText(join(ticket.run!, "blocked.md"));
 			// The coordinator looks first: a tool or the sandbox that failed works again, and it finishes the
 			// job; a real question about the spec stays a stop.
@@ -1282,20 +1892,23 @@ export function createPipeline(deps: PipelineDeps) {
 			await onBranch(ticket, "coder");
 			await keptTests(ticket, task.state.checkpoint.frozen, "coder");
 			if ((await gitOk(ticket.worktree!, "rev-list", "--count", `refs/remotes/origin/${config.base}..HEAD`)) === "0") throw new Blocked("coder made no commits");
+			await updateClaimsFromChanges(runtime, context, ticket, "coder", Object.keys(task.state.checkpoint.frozen));
 			await advance(task, runtime, context, { phase: "verify-code", step: null });
 		},
 		"verify-code": async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
 			const cp = task.state.checkpoint;
 			const round = cp.round === 1 ? 2 : 3;
-			const { ok, killed, tail, retried } = await verify(ticket, round, cp.baselineRed, context, `verify-${round}.log`, 1);
+			const { ok, killed, tail, retried, ms } = await verify(ticket, round, cp.baselineRed, context, `verify-${round}.log`, 1, true);
 			if (killed && (await canRepair(task, "verify-code"))) throw new Repairable("killed", `VERIFY_CMD was killed (out of memory or SIGKILL, verify-${round}.log)`, `$ ${await verifyCommand()}\n${tail}`);
 			if (killed) throw new Blocked(`VERIFY_CMD was killed (out of memory or SIGKILL, verify-${round}.log): ${KILLED_HELP}`);
 			const record = (t: Ticket) => {
 				if (!config.verifyCmd) return;
-				t.verify.push({ round, ok, log: `verify-${round}.log` });
+				t.verify.push({ round, ok, log: `verify-${round}.log`, ms });
 				addEvent(t, { kind: "verify", level: ok ? "info" : cp.baselineRed ? "warn" : "error", text: `VERIFY_CMD ${ok ? "passes" : "fails"}${retried && ok ? " (flaky: it failed once)" : ""} after the coder's ${cp.round === 1 ? "first" : "second"} try (verify-${round}.log)` });
+				addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `Fresh verifier ${ok ? "passed" : "failed"} in ${duration(ms)} (verify-fresh-${round}.log; fresh worktree and container)` });
 			};
+			if (!ok && !killed) await reroute(runtime, context, ticket, cp.round + 1, "failed verify", `VERIFY_CMD failed:\n${tail.slice(-3000)}`);
 			if (ok || cp.baselineRed) {
 				await advance(task, runtime, context, { phase: "docs", round: 1 }, record);
 			} else if (cp.round === 1) {
@@ -1306,9 +1919,15 @@ export function createPipeline(deps: PipelineDeps) {
 			}
 		},
 		docs: async (task, runtime, context) => {
+			const docTicket = await ticketOf(task, runtime, context);
+			if (docTicket.type === "chore" || docTicket.trigger?.kind === "chore") {
+				await advance(task, runtime, context, { phase: "runtime", step: null }, (t) => addEvent(t, { kind: "docs", text: "Docs writer skipped (chore ticket)" }));
+				return;
+			}
 			if (await hasRole(config.here, "docs")) {
 				if (!(await runAgent(task, runtime, context, "docs", 1))) return;
 				const after = await ticketOf(task, runtime, context);
+				await requireHandoff(task, runtime, context, "docs", 1, stepFor(after, "docs", 1)!);
 				await onBranch(after, "docs writer");
 				await keptTests(after, task.state.checkpoint.frozen, "docs writer");
 			}
@@ -1327,6 +1946,7 @@ export function createPipeline(deps: PipelineDeps) {
 						: null;
 			if (why !== null) {
 				await advance(task, runtime, context, { phase: "sync-base", step: null }, (t) => {
+					t.runtime = { verdict: "skipped", reason: why };
 					if (config.runtimeCheck) addEvent(t, { kind: "runtime", text: `Browser check skipped: ${why}` });
 				});
 				return;
@@ -1337,8 +1957,13 @@ export function createPipeline(deps: PipelineDeps) {
 			const check = await readText(join(after.run!, "runtime.md"));
 			if (check.trim() === "") throw new Blocked("runtime checker wrote no runtime.md");
 			const verdict = /^VERDICT: FAIL$/m.test(check) ? "FAIL" : /^VERDICT: PASS$/m.test(check) ? "PASS" : "not run";
+			// Named screenshots saved under RUN_DIR/screenshots: these are uploaded after the PR opens.
+			const shots = (await readdir(join(after.run!, "screenshots")).catch(() => [] as string[]))
+				.filter((f) => /\.(?:png|jpe?g|webp|gif)$/i.test(f)).sort();
 			await advance(task, runtime, context, { phase: "sync-base", step: null }, (t) => {
-				addEvent(t, { kind: "runtime", level: verdict === "FAIL" ? "warn" : "info", text: `Browser check: ${verdict} (runtime.md)` });
+				t.runtime = { verdict };
+				t.screenshots = shots;
+				addEvent(t, { kind: "runtime", level: verdict === "FAIL" ? "warn" : "info", text: `Browser check: ${verdict} (runtime.md${shots.length > 0 ? `, ${shots.length} screenshot(s)` : ""})` });
 			});
 		},
 		"sync-base": async (task, runtime, context) => {
@@ -1355,13 +1980,19 @@ export function createPipeline(deps: PipelineDeps) {
 			}
 			const moved = !/Already up to date/i.test(merged.stdout);
 			// The base's own changes can break this branch: the check runs on the merge.
-			const { ok, killed, tail } = await verify(ticket, 0, task.state.checkpoint.baselineRed, context, "verify-sync.log", 1);
+			const { ok, killed, tail, ms: syncMs } = await verify(ticket, 0, task.state.checkpoint.baselineRed, context, "verify-sync.log", 1, true);
 			if (killed && (await canRepair(task, "sync-base"))) throw new Repairable("killed", "VERIFY_CMD was killed after the base merge (out of memory or SIGKILL)", `$ ${await verifyCommand()}\n${tail}`);
 			if (killed) throw new Blocked(`VERIFY_CMD was killed after the base merge (out of memory or SIGKILL, verify-sync.log): ${KILLED_HELP}`);
 			if (!ok && !task.state.checkpoint.baselineRed) throw new Repairable("verify", "VERIFY_CMD fails after the base merge (verify-sync.log)", `$ ${await verifyCommand()}\n${tail}`);
+			const syncedBaseSha = (await git(ticket.worktree!, "rev-parse", `refs/remotes/origin/${config.base}`)).stdout.trim();
 			await advance(task, runtime, context, { phase: "pr-summary", step: null }, (t) => {
+				t.baseSynced = true;
+				if (syncedBaseSha !== "") t.checkedBaseSha = syncedBaseSha;
 				addEvent(t, { kind: "git", text: moved ? `Merged origin/${config.base} into ${t.branch}` : `The base did not move: origin/${config.base} is already in ${t.branch}` });
-				if (config.verifyCmd) addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `VERIFY_CMD ${ok ? "passes" : "fails"} after the base merge (verify-sync.log)` });
+				if (config.verifyCmd) {
+					addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `VERIFY_CMD ${ok ? "passes" : "fails"} after the base merge (verify-sync.log)` });
+					addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `Fresh verifier ${ok ? "passed" : "failed"} in ${duration(syncMs)} (verify-fresh-sync.log; fresh worktree and container)` });
+				}
 			});
 		},
 		"pr-summary": async (task, runtime, context) => {
@@ -1371,18 +2002,24 @@ export function createPipeline(deps: PipelineDeps) {
 			if (!(await readText(join(ticket.run!, "pr-title.txt"))).trim() || !(await readText(join(ticket.run!, "pr-body.md"))).trim()) {
 				throw new Blocked("PR summary writer wrote no title or body");
 			}
-			await advance(task, runtime, context, { phase: "pr", step: null });
+			const risk = await riskOf(ticket);
+			const body = withRiskSection(await readText(join(ticket.run!, "pr-body.md")), risk);
+			await writeFile(join(ticket.run!, "pr-body.md"), body);
+			await advance(task, runtime, context, { phase: "pr", step: null }, (t) => {
+				t.risk = risk;
+				addEvent(t, { kind: "pr", level: risk.level === "high" ? "warn" : "info", text: `Risk: ${risk.level}${risk.failSafe ? " (fail safe high)" : ""}${risk.reasons.length > 0 ? `: ${risk.reasons.slice(0, 3).join("; ")}` : ""}`.slice(0, 400) });
+			});
 		},
 		pr: async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
 			// The backend PRs go first: the frontend PR links them.
 			const backendPrs = await pushBackends(ticket, runtime, context);
-			await pushSafely(ticket, runtime, context);
+			const pushed = await pushSafely(ticket, runtime, context);
 			let pr = ticket.pr ?? (await gitHost.prFor(ticket.worktree!, ticket.branch!));
 			let assigned = "";
+			const title = await scrub(runtime, context, ticket, "the PR title", (await readText(join(ticket.run!, "pr-title.txt"))).trim());
 			if (pr !== null) await linkBackendPrs(runtime, context, ticket, pr, ticket.backendPrs ?? [], backendPrs);
 			if (pr === null) {
-				const title = await scrub(runtime, context, ticket, "the PR title", (await readText(join(ticket.run!, "pr-title.txt"))).trim());
 				const body = await scrub(runtime, context, ticket, "the PR body", withBackendPrs(await readText(join(ticket.run!, "pr-body.md")), backendPrs));
 				pr = await gitHost.createDraft(ticket.worktree!, config.base, ticket.branch!, title, body);
 				if (config.prLabel) await gitHost.addLabel(ticket.worktree!, pr, config.prLabel).catch((e) => log(ticket, `label: ${e instanceof Error ? e.message : e}`));
@@ -1396,6 +2033,21 @@ export function createPipeline(deps: PipelineDeps) {
 					log(ticket, assigned);
 				}
 			}
+			// Upload named screenshots to the PR's assets branch (never the PR branch), redacting names.
+			const urls = [...(ticket.screenshotUrls ?? [])];
+			for (const name of ticket.screenshots ?? []) {
+				if (urls.some((u) => u.name === name)) continue;
+				if (gitHost.uploadImage === undefined) break;
+				const content = await readFile(join(ticket.run!, "screenshots", name)).catch(() => null);
+				if (content === null) continue;
+				const url = await gitHost.uploadImage(ticket.worktree!, pr, name, content.toString("base64"), config.base).catch(() => null);
+				if (url !== null) urls.push({ name: redact(name).text, url });
+			}
+			if (title) {
+				const body = withBackendPrs(await readText(join(ticket.run!, "pr-body.md")), backendPrs);
+				const withShots = prBodyWithScreenshots({ ...ticket, screenshotUrls: urls }, body);
+				await gitHost.edit(ticket.worktree!, pr, title, await scrub(runtime, context, ticket, "the PR body", withShots)).catch((e) => log(ticket, `PR edit: ${e instanceof Error ? e.message : e}`));
+			}
 			log(ticket, `PR ${pr}`);
 			// The PR is up: the ticket waits on engineers from here (review and judge only add to the PR).
 			await setStatus(runtime, context, ticket, config.statuses.inReview);
@@ -1403,61 +2055,81 @@ export function createPipeline(deps: PipelineDeps) {
 				addEvent(t, { kind: "pr", text: `${t.pr === null ? "Draft PR opened" : "PR"}: ${pr} (branch ${t.branch} pushed)` });
 				if (assigned) addEvent(t, { kind: "pr", text: assigned, ...(assigned.startsWith("Could not") ? { level: "warn" as const } : {}) });
 				t.pr = pr;
-			});
+				t.screenshotUrls = urls;
+				t.prePushPassed = pushed.hookPassed;
+				t.secretScanPassed = true;
+			}, { key: `pr:${ticket.id}:${pr}`, input: () => ({ step: null, actor: "factory", kind: "merge", decision: "opened", summary: `Draft PR ${pr} opened on ${ticket.branch}`, evidence: { pr } }) });
 		},
 			review: async (task, runtime, context) => {
 			const round = task.state.checkpoint.round;
-			if (!(await runAgent(task, runtime, context, "review", round))) return;
+			if (config.reviewLenses.length > 1) {
+				if (!(await runLensReview(task, runtime, context, round))) return;
+			} else if (!(await runAgent(task, runtime, context, "review", round))) return;
 			const ticket = await ticketOf(task, runtime, context);
 			await readOnly(ticket, task.state.checkpoint.stepHead, "reviewer");
 			const file = `review-${round}.md`;
 			const review = await readText(join(ticket.run!, file));
 			if (review.trim() === "") throw new Blocked(`reviewer wrote no ${file}`);
-			// The verdict is the last line, and a P1 or P2 in the body wins over it: a model can write PASS
-			// under a finding it just made.
+			const report = await requireHandoff(task, runtime, context, "review", round, stepFor(ticket, "review", round)!);
+			// The verdict comes from the validated handoff, and a P1 or P2 in the body wins over it: a model
+			// can write PASS under a finding it just made.
 			const lastLine = review.split("\n").map((l) => l.trim()).filter((l) => l !== "").at(-1) ?? "";
 			const declared = /^VERDICT: (PASS|FIX)$/.exec(lastLine)?.[1] ?? null;
-			const blocking = review.split("\n").find((l) => BLOCKING.test(l))?.trim() ?? null;
-			const verdict = declared === "PASS" && blocking === null ? "PASS" : "FIX";
+			const bodyBlocking = review.split("\n").find((l) => BLOCKING.test(l))?.trim() ?? null;
+			const findings = Array.isArray(report.findings) ? (report.findings as { severity?: string; text?: string }[]) : [];
+			const reportBlocking = findings.find((f) => f.severity === "P1" || f.severity === "P2");
+			const blocking = bodyBlocking ?? (reportBlocking === undefined ? null : `${reportBlocking.severity ?? "P1"} ${reportBlocking.text ?? ""}`.trim());
+			const verdict = report.verdict === "PASS" && blocking === null ? "PASS" : "FIX";
 			const conflict = declared === "PASS" && blocking !== null
 				? `the VERDICT line says PASS, but this finding is P1 or P2: ${blocking.slice(0, 200)}`
 				: declared === null ? `the last line is not VERDICT: PASS or VERDICT: FIX: ${lastLine.slice(0, 200)}` : null;
-			const inline = await inlineComments(join(ticket.run!, `review-${round}.comments.json`));
+			const inline = (Array.isArray(report.comments) ? report.comments : []).flatMap((c): InlineComment[] => {
+				const x = c as Record<string, unknown>;
+				if (typeof x.path !== "string" || !Number.isInteger(x.line) || typeof x.body !== "string" || x.body.trim() === "") return [];
+				const start = Number.isInteger(x.start_line) && (x.start_line as number) >= 1 && (x.start_line as number) < (x.line as number) ? (x.start_line as number) : undefined;
+				return [{ path: x.path.replace(/^\.\//, ""), line: x.line as number, ...(start !== undefined ? { start_line: start } : {}), body: x.body }];
+			}).slice(0, 10);
 			let posted = "";
 			if ((await runtime.memo<boolean>(`pr-comment:review-${round}`, context)) === undefined) {
 				await runtime.memo(`pr-comment:review-${round}`, true, context);
 				posted = await postReview(runtime, context, ticket, round, review, inline);
 			}
 			const last = verdict === "PASS" || round >= config.maxReviewRounds;
+			if (verdict === "FIX" && !last) await reroute(runtime, context, ticket, round + 1, "FIX review", `${review}\n${await readText(join(ticket.run!, "verify-failed.md"))}`);
 			await advance(task, runtime, context, { phase: last ? (task.state.checkpoint.fixed ? "pr-summary-2" : "judge") : "fix", step: null, verdict }, (t) => {
 				t.reviews.push({ round, verdict, file });
 				const end = verdict === "FIX" && last ? ` (no rounds left: MAX_REVIEW_ROUNDS=${config.maxReviewRounds})` : "";
 				addEvent(t, { kind: "review", level: verdict === "PASS" ? "info" : "warn", text: `Review ${round}: ${verdict}${end}; posted on the PR${posted}` });
 				if (conflict !== null) addEvent(t, { kind: "review", level: "warn", text: `Review ${round}: ${conflict}` });
-			});
+			}, { key: `verdict:${ticket.id}:${round}`, input: (t) => ({ step: latestDone(t, "review")?.name ?? null, actor: "agent:review", kind: "verdict", decision: verdict, summary: (conflict ? `${verdict}: ${conflict}` : review.split("\n").find((l) => l.trim() !== "") ?? `Review ${round}: ${verdict}`).slice(0, 400), evidence: { file, pr: t.pr }, model: latestDone(t, "review")?.model ?? null }) });
 		},
 		fix: async (task, runtime, context) => {
 			const round = task.state.checkpoint.round;
 			if (!(await runAgent(task, runtime, context, "fix", round))) return;
 			const ticket = await ticketOf(task, runtime, context);
+			await requireHandoff(task, runtime, context, "fix", round, stepFor(ticket, "fix", round)!);
 			await onBranch(ticket, "fixer");
 			await keptTests(ticket, task.state.checkpoint.frozen, "fixer");
+			await updateClaimsFromChanges(runtime, context, ticket, "fixer", Object.keys(task.state.checkpoint.frozen));
 			// A failure goes to the next reviewer as verify-failed.md, who must count it as a P1.
-			const { ok, retried } = await verify(ticket, 3 + round, task.state.checkpoint.baselineRed, context, `verify-${3 + round}.log`, 1);
+			const { ok, retried, ms: fixMs } = await verify(ticket, 3 + round, task.state.checkpoint.baselineRed, context, `verify-${3 + round}.log`, 1, true);
 			await advance(task, runtime, context, { phase: "push-fix", step: null, fixed: true }, (t) => {
 				if (!config.verifyCmd) return;
-				t.verify.push({ round: 3 + round, ok, log: `verify-${3 + round}.log` });
+				t.verify.push({ round: 3 + round, ok, log: `verify-${3 + round}.log`, ms: fixMs });
 				addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `VERIFY_CMD ${ok ? "passes" : "fails"}${retried && ok ? " (flaky: it failed once)" : ""} after fix ${round} (verify-${3 + round}.log)` });
+				addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `Fresh verifier ${ok ? "passed" : "failed"} in ${duration(fixMs)} (verify-fresh-${3 + round}.log; fresh worktree and container)` });
 			});
 		},
 		"push-fix": async (task, runtime, context) => {
 			// Its own phase: a refused push goes to the coordinator, and only the push runs again.
 			const ticket = await ticketOf(task, runtime, context);
 			const backendPrs = await pushBackends(ticket, runtime, context);
-			await pushSafely(ticket, runtime, context);
+			const pushed = await pushSafely(ticket, runtime, context);
 			// A fix that first touched a backend repo: the frontend PR links its new PR too.
 			if (ticket.pr) await linkBackendPrs(runtime, context, ticket, ticket.pr, ticket.backendPrs ?? [], backendPrs);
 			await advance(task, runtime, context, { phase: "review", round: task.state.checkpoint.round + 1, step: null }, (t) => {
+				t.prePushPassed = pushed.hookPassed;
+				t.secretScanPassed = true;
 				addEvent(t, { kind: "git", text: `Fixes pushed to ${ticket.branch}` });
 			});
 		},
@@ -1466,13 +2138,16 @@ export function createPipeline(deps: PipelineDeps) {
 			if (!(await runAgent(task, runtime, context, "pr-summary", 2))) return;
 			const ticket = await ticketOf(task, runtime, context);
 			await readOnly(ticket, task.state.checkpoint.stepHead, "PR summary writer");
+			const risk = await riskOf(ticket);
 			const title = (await readText(join(ticket.run!, "pr-title.txt"))).trim();
-			const body = withBackendPrs(await readText(join(ticket.run!, "pr-body.md")), ticket.backendPrs ?? []);
+			const body = withRiskSection(withBackendPrs(await readText(join(ticket.run!, "pr-body.md")), ticket.backendPrs ?? []), risk);
 			if (title && body.trim()) {
-				const [t, b] = [await scrub(runtime, context, ticket, "the PR title", title), await scrub(runtime, context, ticket, "the PR body", body)];
+				const [t, b] = [await scrub(runtime, context, ticket, "the PR title", title), await scrub(runtime, context, ticket, "the PR body", prBodyWithScreenshots(ticket, body))];
 				await gitHost.edit(ticket.worktree!, ticket.pr!, t, b).catch((e) => log(ticket, `PR edit: ${e instanceof Error ? e.message : e}`));
 			}
-			await advance(task, runtime, context, { phase: "judge", step: null });
+			await advance(task, runtime, context, { phase: "judge", step: null }, (t) => {
+				t.risk = risk;
+			});
 		},
 		judge: async (task, runtime, context) => {
 			// Best effort: a failed judge is logged and the ticket carries on.
@@ -1480,10 +2155,18 @@ export function createPipeline(deps: PipelineDeps) {
 			let ticket: Ticket | null = null;
 			let skipped = "";
 			try {
-				if (!(await runAgent(task, runtime, context, "judge", 1))) return;
+				const judgedTicket = await ticketOf(task, runtime, context);
+				if (judgedTicket.type === "chore" || judgedTicket.trigger?.kind === "chore") {
+					skipped = "chore ticket: judge skipped";
+					ticket = judgedTicket;
+				} else {
+					if (!(await runAgent(task, runtime, context, "judge", 1))) return;
 				ticket = await ticketOf(task, runtime, context);
-				const report = judgeReport(JSON.parse(unfence(await readText(join(ticket.run!, "judge.json")))));
+				const parsed = validateHandoff("judge", await readText(join(ticket.run!, "judge.json")), "judge.json");
+				if (!parsed.ok) throw new Blocked(parsed.faults.join("; "));
+				const report = judgeReport(parsed.value);
 				if (report !== null) {
+					await recordHandoff(runtime, context, ticket, "judge", stepFor(ticket, "judge", 1)!, parsed.value);
 					judge = report;
 					const met = report.criteria.filter((c) => c.status === "met").length;
 					const text = `Judge: ${report.score}/5. ${report.summary}\nCriteria met: ${met}/${report.criteria.length}. Hallucinations: ${report.hallucinations.length}.\n`;
@@ -1494,6 +2177,7 @@ export function createPipeline(deps: PipelineDeps) {
 						await runtime.memo("pr-comment:judge", true, context);
 						await gitHost.comment(ticket.worktree!, ticket.pr!, await scrub(runtime, context, ticket, "the judge's comment", text)).catch(() => undefined);
 					}
+				}
 				}
 			} catch (error) {
 				if (error instanceof Blocked) skipped = error.message;
@@ -1506,7 +2190,7 @@ export function createPipeline(deps: PipelineDeps) {
 			await advance(task, runtime, context, { phase: "report", step: null }, (t) => {
 				t.judge = judge;
 				addEvent(t, judge ? { kind: "review", text: `Judge: ${judge.score}/5. ${judge.summary}`.slice(0, 400) } : { kind: "review", level: "warn", text: `Judge skipped (best effort${skipped === "" ? "" : `: ${skipped.slice(0, 300)}`})` });
-			});
+			}, { key: `judge:${ticket?.id ?? task.input.ticketId}`, input: (t) => ({ step: latestDone(t, "judge")?.name ?? null, actor: "agent:judge", kind: "judge", decision: judge ? String(judge.score) : "skipped", summary: judge ? `${judge.score}/5: ${judge.summary}` : `Judge skipped: ${skipped || "no report"}`, evidence: { file: "judge.txt" }, model: latestDone(t, "judge")?.model ?? null }) });
 		},
 		report: async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
@@ -1523,6 +2207,47 @@ export function createPipeline(deps: PipelineDeps) {
 			const pass = why === "";
 			const graded = judged ? ` Judge score: ${judged.score}/5.` : "";
 			if (pass) await gitHost.ready(ticket.worktree!, ticket.pr!).catch(() => undefined);
+			let mergedFiles: string[] = [];
+			let mergeNote = "";
+			let mergedSha: string | null = null;
+			let refusal = "";
+			const autoOn = deps.autoMerge?.() ?? config.autoMerge;
+			if (pass && autoOn && ticket.pr !== null) {
+				const reasons: string[] = [];
+				if ((ticket.risk?.level ?? "high") !== "low") reasons.push(`risk is ${ticket.risk?.level ?? "missing"} (only low risk auto-merges)`);
+				if ((ticket.reviews.at(-1)?.verdict ?? "FIX") !== "PASS") reasons.push("AI review did not pass");
+				if (ticket.judge === null || ticket.judge.score < config.judgeMinScore) reasons.push(`judge score ${ticket.judge?.score ?? "missing"} is below JUDGE_MIN_SCORE=${config.judgeMinScore}`);
+				const lastVerify = ticket.verify.at(-1);
+				if (config.verifyCmd && (lastVerify === undefined || !lastVerify.ok)) reasons.push("VERIFY_CMD did not pass");
+				if (ticket.prePushPassed !== true) reasons.push("pre-push hook did not pass");
+				if (ticket.secretScanPassed !== true) reasons.push("secret scan did not pass");
+				if (ticket.baseSynced !== true) reasons.push("base branch was not synced");
+				if (ticket.human?.state === "OPEN" && askingForChanges(ticket.human.comments)) reasons.push("a human comment asks for changes");
+				const checks = await gitHost.checks?.(ticket.worktree!, ticket.pr).catch(() => []);
+				const badChecks = (checks ?? []).filter((c) => c.bucket !== "pass" && c.bucket !== "skipping");
+				if (badChecks.length > 0) reasons.push(`CI checks not green: ${badChecks.map((c) => `${c.name} (${c.bucket})`).join(", ")}`);
+				if (reasons.length > 0) {
+					refusal = reasons.join("; ");
+					mergeNote = `Auto-merge refused: ${refusal}`;
+					await prCommentOnce(runtime, context, ticket, "auto-merge", `Auto-merge refused: ${refusal}. This PR needs a human reviewer.`);
+					log(ticket, mergeNote);
+				} else {
+					const result: { merged: boolean; sha?: string; message?: string } = await gitHost.merge(ticket.worktree!, ticket.pr, config.autoMergeMethod).catch((e: unknown) => ({ merged: false, message: message(e) }));
+					if (result.merged) {
+						mergedSha = result.sha ?? null;
+						mergedFiles = await changedFiles(ticket.worktree!).catch(() => []);
+						const allowed = `low risk, review PASS, judge ${ticket.judge?.score ?? "?"}/5, VERIFY_CMD passed, pre-push passed, secret scan clean, base synced, CI green, no blocking human comment`;
+						mergeNote = `Auto-merged by the factory (${config.autoMergeMethod}): ${allowed}`;
+						await prCommentOnce(runtime, context, ticket, "auto-merge", `Merged automatically by the factory: ${allowed}.`);
+						log(ticket, mergeNote);
+					} else {
+						refusal = result.message ?? "merge was refused";
+						mergeNote = `Auto-merge refused by GitHub: ${refusal}`;
+						await prCommentOnce(runtime, context, ticket, "auto-merge", `Auto-merge refused by GitHub: ${refusal}. This PR needs a human.`);
+						log(ticket, mergeNote);
+					}
+				}
+			}
 			await commentOnce(runtime, context, ticket, "report", pass
 				? `PR ready for human review: ${ticket.pr}\nAI review passed (no P1/P2).${graded}`
 				: `PR (draft): ${ticket.pr}\n${why} Needs a human. See PR comments.${graded}`);
@@ -1531,6 +2256,13 @@ export function createPipeline(deps: PipelineDeps) {
 				t.state = "in_review";
 				t.phase = "report";
 				if (!pass) addEvent(t, { kind: "review", level: "warn", text: `PR stays a draft: ${why}` });
+				if (mergeNote !== "") addEvent(t, { kind: "pr", level: mergedSha ? "info" : "warn", text: mergeNote.slice(0, 500) });
+				if (mergedSha !== null) {
+					t.human = { at: Date.now(), state: "MERGED", comments: [], mergeCommit: mergedSha, prUrl: ticket.pr, branch: ticket.branch, mergedAt: Date.now(), changedFiles: mergedFiles };
+					t.mergedBy = { by: "factory", reason: mergeNote, at: Date.now() };
+				} else if (refusal !== "") {
+					t.mergedBy = null;
+				}
 			});
 		},
 	};
@@ -1597,7 +2329,7 @@ export function createPipeline(deps: PipelineDeps) {
 		// The phase's own finished step (the coder's) is kept: after the repair it is not run again.
 		await advance(task, runtime, context, { repair: { n, phase, kind: error.kind, resume: cp.step }, repairs: { ...repairs, [phase]: tries }, step: null }, (t) => {
 			addEvent(t, { kind: "repair", level: "warn", text: `Coordinator called (${tries}/${config.maxRepairs} for "${label(phase)}"): ${error.message}` });
-		});
+		}, { key: `repair:${ticket.id}:${n}`, input: () => ({ step: `coordinate-${n}`, actor: "factory", kind: "repair", decision: error.kind, summary: error.message, evidence: { file: `failure-${n}.md` } }) });
 		return true;
 	};
 	/** The coordinator's step, then its checks; the failed phase runs again after it. */
@@ -1626,11 +2358,26 @@ export function createPipeline(deps: PipelineDeps) {
 		const summary = (report.split("\n").find((l) => l.trim() !== "")?.trim() ?? "no report").replace(/[.\s]+$/, "");
 		await advance(task, runtime, context, { repair: null, step: rep.resume ?? null }, (t) => {
 			addEvent(t, { kind: "repair", text: `Coordinator: ${redact(summary).text.slice(0, 300)}. "${label(rep.phase)}" runs again` });
-		});
+		}, { key: `coordinator:${ticket.id}:${rep.n}`, input: () => ({ step: `coordinate-${rep.n}`, actor: "agent:coordinate", kind: "repair", decision: lesson === "" || /^none\.?$/i.test(lesson) ? "no-lesson" : "lesson", summary: redact(summary).text.slice(0, 500), evidence: { file: `repair-${rep.n}.md` } }) });
 	};
 
 	/** Every phase: a Blocked error (or any other failure) blocks the ticket instead of faulting the task. */
 	const guarded = (phase: Phase): Handler => async (task, runtime, context) => {
+		const budgetTicket = await ticketOf(task, runtime, context);
+		const budget = budgetState(budgetTicket, config.ticketBudgetUsd);
+		if (budget.exceeded && !budgetTicket.paused) {
+			await runtime.commit(async (tx) => {
+				await editTicket(tx, budgetTicket.id, (t) => {
+					if (t.paused) return;
+					t.paused = { at: Date.now(), reason: "ticket budget" };
+					addEvent(t, { kind: "budget", level: "warn", text: `Paused: ticket budget reached (${usd(budget.spent)} of ${usd(budget.limit)}); raise it with ff budget ${t.cid} <usd>` });
+				});
+				return { status: "running", checkpoint: { ...task.state.checkpoint, polls: task.state.checkpoint.polls + 1 } };
+			}, context);
+			await nap(gatePollMs, runtime.signal, task.input.ticketId);
+			return;
+
+		}
 		// Paused: hold before the phase (a waiting phase must commit a changed checkpoint).
 		if ((await ticketOf(task, runtime, context)).paused) {
 			await runtime.commit(async (_tx, current) => ({ status: "running", checkpoint: { ...current.state.checkpoint, polls: current.state.checkpoint.polls + 1 } }), context);
@@ -1649,7 +2396,7 @@ export function createPipeline(deps: PipelineDeps) {
 			// A deleted ticket: say so plainly, and do not post to it (every call would fail the same way).
 			const gone = error instanceof TicketGone;
 			const reason = gone
-				? `${error.message}${ticket.source ? ": make a new one with New ClickUp ticket (or Fix this on the Sentry issue)" : ": restore it in ClickUp, then Run again, or Remove it"}`
+				? `${error.message}${ticket.source?.kind === "sentry" ? ": make a new one with New ClickUp ticket (or Fix this on the Sentry issue)" : ticket.source?.kind === "prompt" ? ": create a new prompt ticket, or Remove it from the runs list" : ticket.source?.kind === "github" ? ": reopen the issue, or Remove it from the runs list" : ": restore it in ClickUp, then Run again, or Remove it"}`
 				: error instanceof Error ? error.message : String(error);
 			deps.log(`${ticket.cid} FAIL in ${phase}: ${reason}`);
 			if (!gone) {
@@ -1673,15 +2420,22 @@ export function createPipeline(deps: PipelineDeps) {
 		// Stop (ff stop, or the dashboard): owned step conversations are aborted first, bottom-up.
 		abort: async (task, runtime, context) => {
 			wake(); // a slot is free: queued tickets look now
-		const container_ = container(await ticketOf(task as T, runtime as R, context));
+		const abortedTicket = await ticketOf(task as T, runtime as R, context);
+		const container_ = container(abortedTicket);
 			if (container_ !== null) await removeContainer(container_);
+			await removeEgress(config, abortedTicket.cid);
 			await runtime.commit(async (tx) => {
+				let stopSnapshot = null as Ticket | null;
+				releaseClaims(tx, await tx.doc(ClaimsDoc), task.input.ticketId);
 				await editTicket(tx, task.input.ticketId, (t) => {
 					t.state = "stopped";
 					t.slot = null;
 					t.paused = null;
 					addEvent(t, { kind: "control", level: "warn", text: "Stopped" });
+					stopSnapshot = t;
 				});
+				const snap = stopSnapshot as Ticket | null;
+				if (snap !== null) await addDecisionOnce(tx, { ticket: snap.id, run: snap.run, step: snap.steps.findLast((s) => s.status === "running")?.name ?? null, phase: snap.phase, actor: "you", kind: "stop", decision: "stopped", summary: "Ticket stopped", evidence: {} }, `stop:${snap.id}:${task.id}`);
 				return { status: "terminal", outcome: { status: "aborted" } };
 			}, context);
 		},
