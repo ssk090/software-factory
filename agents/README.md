@@ -40,6 +40,7 @@ fallback for older run folders that have no sidecar; `judge.json` keeps its shap
 against the judge schema (best effort, never blocks). The pipeline derives the facts it needs from
 the validated handoff when present: the plan's `testCmd` and `repos`, the review's `verdict` and
 inline `comments`, and the coder's blocked status.
+| retro (`RETRO=1`) | `retro.md` | recent runs, ledger, incidents, lessons, agents/skills | edits to `agents/*.md` / `skills/` committed on a retro branch (factory opens one draft PR) |
 
 
 Flow: spec -> planner -> (human gate) -> test writer -> coder -> docs -> runtime (UI change, RUNTIME_CHECK=1) -> sync the base -> PR summary -> draft PR -> review <-> fix -> PR summary again -> judge -> ready. The coordinator runs between phases when a check the factory runs fails. The checks are a refused push, the secret scan, and VERIFY_CMD after the coder's second try. The phase runs again after its repair.

@@ -73,6 +73,10 @@ export type Config = {
 	/** A judge score below this keeps the PR a draft (JUDGE_MIN_SCORE, 0: no score gate). */
 	readonly judgeMinScore: number;
 	readonly maxParallel: number;
+	/** RETRO=1: allow the retro loop to propose skills/agents PRs. */
+	readonly retro: boolean;
+	readonly retroBudgetUsd: number;
+	readonly retroMaxRuns: number;
 	/** Router tiers and task types (durable/tiers.json or TIERS_FILE). */
 	readonly tiers: Tiers;
 	/** Per-ticket budget in USD (TICKET_BUDGET_USD; 0 = none); per-ticket override wins. */
@@ -88,6 +92,7 @@ export type Config = {
 	readonly baseWatchSeconds: number;
 	/** Most tickets revalidated in one base move. */
 	readonly baseRevalidateMax: number;
+
 	readonly slots: number;
 	readonly cellPortStart: number;
 	readonly cellPortSpan: number;
@@ -274,6 +279,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		maxReviewRounds: Math.max(1, num(env.MAX_REVIEW_ROUNDS, 2, "MAX_REVIEW_ROUNDS")),
 		judgeMinScore: num(env.JUDGE_MIN_SCORE, 3, "JUDGE_MIN_SCORE"),
 		maxParallel: Math.max(1, num(env.MAX_PARALLEL, 1, "MAX_PARALLEL")),
+		retro: flag(env.RETRO, false),
+		retroBudgetUsd: num(env.RETRO_BUDGET_USD, 1, "RETRO_BUDGET_USD"),
+		retroMaxRuns: Math.max(1, Math.floor(num(env.RETRO_MAX_RUNS, 20, "RETRO_MAX_RUNS"))),
 		tiers: loadTiers(env.TIERS_FILE, here, env),
 		ticketBudgetUsd: num(env.TICKET_BUDGET_USD, 0, "TICKET_BUDGET_USD"),
 		subagents: (() => {
@@ -290,6 +298,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		baseWatch: flag(env.BASE_WATCH, true),
 		baseWatchSeconds: Math.max(1, num(env.BASE_WATCH_INTERVAL, 900, "BASE_WATCH_INTERVAL")),
 		baseRevalidateMax: Math.max(1, Math.floor(num(env.BASE_REVALIDATE_MAX, 5, "BASE_REVALIDATE_MAX"))),
+
 		slots: Math.max(1, num(env.SLOTS, 8, "SLOTS")),
 		cellPortStart: num(env.CELL_PORT_START, 20000, "CELL_PORT_START"),
 		cellPortSpan: Math.max(1, num(env.CELL_PORT_SPAN, 100, "CELL_PORT_SPAN")),

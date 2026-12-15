@@ -25,22 +25,24 @@ import { backendCache, backendsDir, backendTree, removeBackendTree } from "./bac
 import { budgetState, ticketUsage } from "./budget.ts";
 import type { Config } from "./config.ts";
 import { createContext7Extension } from "./context7.ts";
-import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, type TicketAttachment, TicketDoc, TicketIndex } from "./docs.ts";
+import { addDecision, addDecisionOnce, decisionsJsonl, DecisionsDoc, filterDecisions, type DecisionFilter, type DecisionInput, type DecisionRecord } from "./decisions.ts";
+import { addEvent, type IncidentCandidate, type IncidentLink, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, type TicketAttachment, TicketDoc, TicketIndex } from "./docs.ts";
 import { ClaimsDoc, isSharedPath, pathConflict, releaseClaims } from "./claims.ts";
 import { egressEnv, removeEgress } from "./egress.ts";
 import { containerName, dockerEnv, ensureContainer, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
-import { cellEnv, git, gitIdentity, gitOk, push, removeWorktree, repoLocked, useOriginUrl } from "./git.ts";
+import { cellEnv, git, gitIdentity, gitOk, push, removeWorktree, repoLocked, useOriginUrl, writeGuardHooks } from "./git.ts";
 import type { GitHost } from "./github.ts";
 import { chain, family, type Lanes, modelName, parseModel, pickModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
 import { indexScope } from "./index/options.ts";
+import { incidentSummary, matchIncident } from "./incidents.ts";
 import { evaluateRules, type EventKind, type RuleContext } from "./lifecycle.ts";
 import { syncKnowledgeDir } from "./knowledge.ts";
 import { learn, readLessons } from "./lessons.ts";
-
+import { loadRetroState, qualifyingRuns, runEvidence, saveRetroState, type RetroMetrics, type RetroState } from "./retro.ts";
 import { createPipeline, duration, type PipelineInput, sumUsage } from "./pipeline.ts";
 import { escalateRoute, type TaskType } from "./router.ts";
 import { buildPrompt, FactoryAgent, hasRole, STEP_EXTENSIONS } from "./roles.ts";
-import { redact } from "./secrets.ts";
+import { formatFindings, redact, scanBranch } from "./secrets.ts";
 import { createSentrySync, mergeSync, type SentryApi, ticketFor } from "./sentry.ts";
 import { gcWarm } from "./warm.ts";
 import { GitHubIssuesCli, SourcesTracker, githubNumber, isGithubId, localIdOf, writeLocalPrompt, type GitHubIssuesApi, type LocalPrompt } from "./sources.ts";
@@ -99,12 +101,15 @@ export type Scoreboard = {
 	verifyFailures: number;
 	humanComments: number;
 	humanRework: number;
+	incidents: number;
+	incidentsByModel: Record<string, number>;
+	incidentsBySkill: Record<string, number>;
 	cost: number;
 	ms: number;
 	rows: {
 		cid: string; title: string; state: string;
 		judge: number | null; met: number; criteria: number;
-		reviews: number; pass: boolean; repairs: number; verifies: number; human: number; rework: boolean;
+		reviews: number; pass: boolean; repairs: number; verifies: number; human: number; rework: boolean; incidents: number;
 		cost: number; ms: number;
 	}[];
 };
@@ -547,6 +552,7 @@ export class Factory {
 			ticket.approved = { at: Date.now(), note: note.trim() };
 			ticket.updated = Date.now();
 			addEvent(ticket, { kind: "gate", text: `Spec approved${note.trim() ? `, with a note for the coder: ${note.trim().slice(0, 200)}` : ""}` });
+			await addDecision(tx, { ticket: ticketId, run: ticket.run, step: null, phase: "gate", actor: "you", kind: "approve", decision: "approved", summary: `Spec approved${note.trim() ? ` with note: ${note.trim().slice(0, 400)}` : ""}`, evidence: { file: "spec.md" } });
 		}, context);
 		this.wake(ticketId); // the gate sees it now, not at its next poll
 		await this.deps.tracker.setStatus(ticketId, this.deps.config.statuses.approved).catch(() => undefined);
@@ -569,7 +575,7 @@ export class Factory {
 		await this.edit(ticketId, (t) => {
 			t.autoApprove = on;
 			addEvent(t, { kind: "gate", text: on ? "Auto-approve on: the spec and plan are approved without you" : "Auto-approve off: the build waits for your approval" });
-		});
+		}, { actor: "you", kind: "rule", step: null, decision: on ? "auto-approve-on" : "auto-approve-off", summary: on ? "Auto-approve on" : "Auto-approve off", evidence: {} });
 		this.wake(ticketId);
 		return (await this.ticket(ticketId))!;
 	}
@@ -599,6 +605,9 @@ export class Factory {
 		if (this.deps.lanesFile) await saveLanes(this.deps.lanesFile, next);
 		Object.assign(lanes, next);
 		this.deps.log?.(`settings: ${role} ${before} -> ${model ?? `same as ${resetTo}`}`);
+		await this.root.commit(async (tx) => {
+			await addDecision(tx, { ticket: null, run: null, step: null, phase: null, actor: "you", kind: "model", decision: model ?? `same as ${resetTo}`, summary: `Settings: ${role} ${before} -> ${model ?? `same as ${resetTo}`}`, evidence: { file: "durable/lanes.json" }, model });
+		}, context);
 		return this.lanesView();
 	}
 
@@ -629,7 +638,9 @@ export class Factory {
 				t.modelsChosen = true;
 				addEvent(t, { kind: "models", text: "Models confirmed" });
 			}
-		});
+		}, role !== undefined
+			? { actor: "you", kind: "model", step: null, decision: typeof model === "string" ? `${role}=${model}` : `${role}=default`, summary: typeof model === "string" ? `Ticket model for ${role}: ${model}` : `${role} back to its default model`, evidence: {}, model: typeof model === "string" ? model : null }
+			: { actor: "you", kind: "model", step: null, decision: "confirmed", summary: "Ticket models confirmed", evidence: {} });
 		this.wake(ticketId);
 		return this.ticketModels(ticketId);
 	}
@@ -663,7 +674,7 @@ export class Factory {
 				t.route = { ...t.route, start: r.start, tier: r.tier, reason: r.reason };
 				addEvent(t, { kind: "models", text: `Route re-escalated on steer: ${r.tier} tier` });
 			}
-		});
+		}, { actor: "you", kind: "steer", step: step.name, decision: step.name, summary: text.trim().slice(0, 1000), evidence: {} });
 		return { step: step.name };
 	}
 
@@ -688,7 +699,7 @@ export class Factory {
 				t.route = { ...t.route, start: r.start, tier: r.tier, reason: r.reason };
 				addEvent(t, { kind: "models", text: `Route re-escalated on a revision: ${r.tier} tier` });
 			}
-		});
+		}, { actor: "you", kind: "revise", step: null, phase: "gate", decision: input.file, summary: comment.slice(0, 1000), evidence: { file: input.file } });
 		this.wake(ticketId);
 		return (await this.ticket(ticketId))!;
 	}
@@ -728,12 +739,16 @@ export class Factory {
 		await rm(backendsDir(worktree), { recursive: true, force: true });
 	}
 
-	/** Change a ticket's document (from outside its pipeline). */
-	private edit(ticketId: string, change: (ticket: Ticket) => void): Promise<void> {
+	/** Change a ticket's document (from outside its pipeline), optionally with a decision in the same commit. */
+	private edit(ticketId: string, change: (ticket: Ticket) => void, decision?: Omit<DecisionInput, "ticket" | "run" | "phase" | "at" | "id"> & { run?: string | null; phase?: string | null }): Promise<void> {
 		return this.root.commit(async (tx) => {
 			const ticket = (await tx.doc(TicketDoc, ticketId, ticketId)) as Ticket;
 			change(ticket);
 			ticket.updated = Date.now();
+			if (decision !== undefined) {
+				const { run, phase, ...rest } = decision;
+				await addDecision(tx, { ticket: ticketId, run: run ?? ticket.run, phase: phase ?? ticket.phase, ...rest });
+			}
 		}, context);
 	}
 
@@ -756,7 +771,7 @@ export class Factory {
 				const step = t.steps.findLast((s) => s.status === "running");
 				const where = step ? `; ${step.name} finishes its current request, then waits` : "";
 				addEvent(t, { kind: reason === BUDGET ? "budget" : "control", level: "warn", text: reason === BUDGET ? `Paused: ${this.throttle.budgetText()}${where}` : `Paused by ${reason}${where}` });
-			});
+			}, { actor: reason === "you" ? "you" : "factory", kind: "pause", step: ticket!.steps.findLast((s) => s.status === "running")?.name ?? null, decision: reason, summary: `Paused by ${reason}${reason === BUDGET ? `: ${this.throttle.budgetText()}` : ""}`, evidence: {} });
 		}
 		return (await this.ticket(ticketId))!;
 	}
@@ -774,7 +789,7 @@ export class Factory {
 			if (step) step.pausedMs = (step.pausedMs ?? 0) + held;
 			addEvent(t, { kind: t.paused.reason === BUDGET ? "budget" : "control", text: `Continued by ${by} after ${duration(held)}` });
 			t.paused = null;
-		});
+		}, { actor: by === "you" ? "you" : "factory", kind: "resume", step: null, decision: "resumed", summary: `Continued by ${by}`, evidence: {} });
 		this.wake(ticketId);
 		return (await this.ticket(ticketId))!;
 	}
@@ -805,10 +820,17 @@ export class Factory {
 			// The factory's HEAD against the branch's head after the merge: did people change the code?
 			const factoryHead = ticket.steps.findLast((s) => s.headAfter !== undefined)?.headAfter ?? null;
 			const reworked = feedback.head !== null && factoryHead !== null && feedback.head !== factoryHead;
+			const changedFiles = (await git(ticket.worktree, "diff", "--name-only", `refs/remotes/origin/${config.base}...HEAD`)).stdout.split("\n").filter(Boolean);
+			const mergedAt = feedback.state === "MERGED" ? Date.now() : null;
 			await this.edit(ticket.id, (t) => {
-				t.human = { at: Date.now(), state: feedback.state, comments, reworked };
+				t.human = { at: Date.now(), state: feedback.state, comments, reworked, mergeCommit: feedback.mergeCommit ?? null, prUrl: ticket.pr, branch: ticket.branch, mergedAt, changedFiles };
 				addEvent(t, { kind: "lesson", text: feedback.state === "OPEN" ? "PR still open: human feedback is not read yet" : `Human feedback read from the ${feedback.state} PR: ${comments.length === 0 ? "no comments" : `${comments.length} comment(s)`}${reworked ? ", and people changed the branch after the factory" : ""}` });
-			});
+			}, { actor: "factory", kind: "merge", step: null, decision: feedback.state, summary: `PR ${feedback.state}: ${comments.length} comment(s)${reworked ? ", human rework" : ""}`, evidence: { pr: ticket.pr, commit: feedback.mergeCommit ?? null, file: ticket.run ?? null } });
+			if (reworked) {
+				await this.root.commit(async (tx) => {
+					await addDecision(tx, { ticket: ticket.id, run: ticket.run, step: null, phase: "report", actor: "you", kind: "rule", decision: "human-rework", summary: `A person changed the branch after the factory (${ticket.cid})`, evidence: { pr: ticket.pr, commit: feedback.head ?? null } });
+				}, context);
+			}
 			for (const comment of comments) await learn(config.stateDir, `Human review: ${comment}`, ticket.cid);
 			if (feedback.state === "MERGED" || feedback.state === "CLOSED") {
 				const current = await this.ticket(ticket.id);
@@ -864,6 +886,15 @@ export class Factory {
 	/** The factory's quality numbers: judge scores, criteria, review rounds, repairs, checks, cost and time. */
 	async scoreboard(): Promise<Scoreboard> {
 		const tickets = await this.tickets();
+		const incidents = Object.values((await this.inbox()).issues).map((i) => i.incident).filter((i): i is IncidentLink => i !== undefined && i !== null && i.status === "confirmed");
+		const incidentsByTicket = new Map<string, number>();
+		const incidentsByModel: Record<string, number> = {};
+		const incidentsBySkill: Record<string, number> = {};
+		for (const inc of incidents) {
+			incidentsByTicket.set(inc.ticketId, (incidentsByTicket.get(inc.ticketId) ?? 0) + 1);
+			if (inc.report.model) incidentsByModel[inc.report.model] = (incidentsByModel[inc.report.model] ?? 0) + 1;
+			for (const skill of inc.report.skills) incidentsBySkill[skill] = (incidentsBySkill[skill] ?? 0) + 1;
+		}
 		const rows = tickets.filter((t) => t.steps.length > 0).map((t) => {
 			// The full report lands with the judge's own output (issue #26); an older ticket has only the score.
 			const judged = t.judge as { score: number; summary: string; criteria?: { status: string }[] } | null;
@@ -879,6 +910,7 @@ export class Factory {
 				verifies: t.verify.filter((v) => !v.ok).length,
 				human: t.human?.comments.length ?? 0,
 				rework: t.human?.reworked === true,
+				incidents: incidentsByTicket.get(t.id) ?? 0,
 				cost, ms,
 			};
 		});
@@ -896,6 +928,9 @@ export class Factory {
 			verifyFailures: sum(rows.map((r) => r.verifies)),
 			humanComments: sum(rows.map((r) => r.human)),
 			humanRework: rows.filter((r) => r.rework).length,
+			incidents: incidents.length,
+			incidentsByModel,
+			incidentsBySkill,
 			cost: sum(rows.map((r) => r.cost)),
 			ms: sum(rows.map((r) => r.ms)),
 			rows,
@@ -923,6 +958,240 @@ export class Factory {
 
 	async inbox() {
 		return (await this.harness.snapshot(SentryInbox, context)) ?? { issues: {}, environment: "", lastSync: null, lastError: null };
+	}
+
+	/** Read the decision ledger with filters (newest first). */
+	async decisions(filter: DecisionFilter = {}): Promise<{ records: DecisionRecord[]; total: number }> {
+		const doc = (await this.harness.snapshot(DecisionsDoc, context)) ?? { next: 1, decisions: [] };
+		return filterDecisions(doc.decisions, filter);
+	}
+
+	/** Export decisions as JSONL for a date range or the same filters. */
+	async decisionsJsonl(filter: DecisionFilter = {}): Promise<string> {
+		const all = await this.decisions({ ...filter, limit: 500, offset: 0 });
+		const records = all.total > 500 ? (await this.decisions({ ...filter, limit: 500, offset: 500 })).records : [];
+		return decisionsJsonl([...all.records, ...records]);
+	}
+
+	/** Build incident candidates from merged tickets (merge commit, PR, model/skills/review/judge, changed files). */
+	private async incidentCandidates(): Promise<IncidentCandidate[]> {
+		const out: IncidentCandidate[] = [];
+		for (const t of await this.tickets()) {
+			if (t.human?.state !== "MERGED") continue;
+			if ((t.human.mergeCommit ?? "") === "" && (t.human.prUrl ?? t.pr ?? "") === "") continue;
+			const lastStep = t.steps.at(-1);
+			const lastReview = t.reviews.at(-1);
+			out.push({
+				ticketId: t.id, cid: t.cid, pr: t.pr ?? t.human.prUrl ?? null, branch: t.branch ?? t.human.branch ?? null,
+				mergeCommit: t.human.mergeCommit ?? null, mergedAt: t.human.mergedAt ?? t.human.at ?? null,
+				model: lastStep?.model ?? null, skills: lastStep?.skills ?? [], promptHash: lastStep?.promptHash ?? null, lane: lastStep?.lane ?? [],
+				reviewVerdict: lastReview?.verdict ?? null, judgeScore: t.judge?.score ?? null,
+				changedFiles: t.human.changedFiles ?? [], reworked: t.human.reworked === true, specGaps: t.judge?.specGaps ?? [],
+			});
+		}
+		return out;
+	}
+
+	/** During Sentry sync: suggest incident links for new/regressed issues, never auto-blame. */
+	async matchSentryIncidents(): Promise<number> {
+		if (this.deps.sentry === null) return 0;
+		const inbox = await this.inbox();
+		const candidates = await this.incidentCandidates();
+		if (candidates.length === 0) return 0;
+		let matched = 0;
+		for (const issue of Object.values(inbox.issues)) {
+			if (issue.gone || issue.incident !== undefined && issue.incident !== null) continue;
+			if (issue.triage !== "new" && issue.substatus !== "regressed") continue;
+			const event = await this.deps.sentry.latestEvent(issue.id).catch(() => null);
+			const found = matchIncident({ title: issue.title, culprit: issue.culprit, release: issue.release ?? null, shortId: issue.shortId, permalink: issue.permalink }, event, candidates);
+			if (found === null) continue;
+			const summary = incidentSummary(found.candidate, found.match);
+			const link: IncidentLink = {
+				ticketId: found.candidate.ticketId, cid: found.candidate.cid, pr: found.candidate.pr,
+				confidence: found.match.confidence, matcher: found.match.matcher, files: found.match.files, matched: found.match.matched,
+				summary, report: found.candidate, at: Date.now(), status: "suggested",
+			};
+			await this.root.commit(async (tx) => {
+				const row = (await tx.doc(SentryInbox)).issues[issue.id];
+				if (row === undefined || (row.incident !== undefined && row.incident !== null)) return;
+				row.incident = link;
+			}, context);
+			matched++;
+		}
+		return matched;
+	}
+
+	/** A person confirms a suggested incident link: store who/when, turn it into a lesson and a ledger entry. */
+	async confirmIncident(issueId: string, by = "you"): Promise<Issue> {
+		return this.decideIncident(issueId, "confirmed", by);
+	}
+
+	/** A person dismisses a suggested incident link: record who/when and a ledger entry, no lesson. */
+	async dismissIncident(issueId: string, by = "you"): Promise<Issue> {
+		return this.decideIncident(issueId, "dismissed", by);
+	}
+
+	private async decideIncident(issueId: string, status: "confirmed" | "dismissed", by: string): Promise<Issue> {
+		let updated: Issue | null = null;
+		await this.root.commit(async (tx) => {
+			const row = (await tx.doc(SentryInbox)).issues[issueId];
+			if (row === undefined) throw new Error(`no Sentry issue ${issueId}`);
+			if (row.incident === undefined || row.incident === null) throw new Error(`Sentry issue ${row.shortId} has no suggested incident link`);
+			if (row.incident.status !== "suggested" && row.incident.status !== status) throw new Error(`incident link for ${row.shortId} is already ${row.incident.status}`);
+			Object.assign(row.incident, { status, decidedBy: by, decidedAt: Date.now() });
+			updated = JSON.parse(JSON.stringify(row)) as Issue;
+			await addDecision(tx, {
+				ticket: row.incident.ticketId, run: null, step: null, phase: null, actor: by, kind: "incident",
+				decision: status, summary: `${row.shortId} ${status}: ${row.incident.summary}`,
+				evidence: { pr: row.incident.pr, commit: row.incident.report.mergeCommit, file: row.permalink || null },
+				model: row.incident.report.model, promptHash: row.incident.report.promptHash, skills: row.incident.report.skills, lane: row.incident.report.lane,
+			});
+		}, context);
+		const row = updated as Issue | null;
+		if (row === null) throw new Error(`no Sentry issue ${issueId}`);
+		if (status === "confirmed" && row.incident !== null && row.incident !== undefined) {
+			await learn(this.deps.config.stateDir, `Incident ${row.shortId} (${row.incident.confidence}): ${row.incident.summary}`, row.incident.ticketId);
+		}
+		return row;
+	}
+
+	/** Retro state metrics for before/after comparisons. */
+	private async retroMetrics(): Promise<RetroMetrics> {
+		const board = await this.scoreboard();
+		return { tickets: board.tickets, avgJudge: board.avgScore, reviewRounds: board.reviewRounds, repairs: board.repairs, incidents: board.incidents };
+	}
+
+	/**
+	 * The retro loop: with RETRO=1, read the runs since the last retro with a signal (low score,
+	 * repairs, human feedback/rework, confirmed incident, blocked), run a read-only-or-writer retro
+	 * agent in a fresh factory worktree, scan for secrets, push one retro branch and open one draft PR
+	 * against the factory repo. Never edits live skills; a human merges. Skipped when nothing changed.
+	 */
+	async runRetro(): Promise<{ skipped: boolean; reason?: string; pr?: string; branch?: string; tickets?: string[]; changedFiles?: string[] }> {
+		const { config } = this.deps;
+		if (!config.retro) return { skipped: true, reason: "RETRO=0 (set RETRO=1 to allow retro PRs)" };
+		const state = await loadRetroState(config.stateDir);
+		if (state.last !== null && state.last !== undefined && (state.last.after === undefined || state.last.after === null)) {
+			const prState = await this.deps.gitHost.state(config.repo, state.last.branch).catch(() => null);
+			if (prState === "MERGED") {
+				const after = await this.retroMetrics();
+				state.last.after = after;
+				state.last.afterAt = Date.now();
+				await saveRetroState(config.stateDir, state);
+				await this.root.commit(async (tx) => {
+					await addDecision(tx, { ticket: null, run: null, step: null, phase: null, actor: "factory", kind: "retro", decision: "metrics-after", summary: `Retro PR ${state.last!.pr} merged; after metrics ${JSON.stringify(after)}`, evidence: { pr: state.last!.pr } });
+				}, context);
+			}
+		}
+		const tickets = await this.tickets();
+		const inbox = await this.inbox();
+		const runs = qualifyingRuns(tickets, Object.values(inbox.issues), state.lastRunAt, { judgeMinScore: config.judgeMinScore, max: config.retroMaxRuns });
+		if (runs.length === 0) return { skipped: true, reason: "no new failure, low score, incident or human feedback to learn from" };
+		if (!(await hasRole(config.here, "retro"))) return { skipped: true, reason: "no retro agent (agents/retro.md)" };
+		const before = await this.retroMetrics();
+		const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 12);
+		const slug = `retro-${stamp}`;
+		const branch = `retro/${stamp}`;
+		const cid = slug;
+		const worktree = join(config.treesDir, slug);
+		const logDir = join(config.runsDir, "_retro", slug);
+		await mkdir(logDir, { recursive: true });
+		await repoLocked(async () => {
+			const fetched = await git(config.repo, "fetch", "-q", "origin", config.base);
+			if (fetched.code !== 0) throw new Error(`git fetch origin ${config.base}: ${fetched.stderr.trim()}`);
+			await git(config.repo, "worktree", "remove", "--force", worktree);
+			await rm(worktree, { recursive: true, force: true });
+			await git(config.repo, "worktree", "prune");
+			await mkdir(join(worktree, ".."), { recursive: true });
+			const added = await git(config.repo, "worktree", "add", "-q", "--no-track", "-B", branch, worktree, `refs/remotes/origin/${config.base}`);
+			if (added.code !== 0) throw new Error(`git worktree add ${worktree}: ${added.stderr.trim()}`);
+		});
+		await writeGuardHooks(config.repo, logDir, cid, branch);
+		const container = containerName(config, cid);
+		let created = false;
+		try {
+			if (container !== null) {
+				await ensureContainer({
+					name: container, image: config.sandboxImage, worktree, run: logDir,
+					gitDir: await gitOk(config.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+					cacheVolume: config.cacheVolume, extraArgs: config.sandboxArgs, index: { dir: config.indexDir, scope: "" },
+				});
+				created = true;
+			}
+			const evidence = [
+				"# Retro evidence",
+				"",
+				`Before metrics: ${JSON.stringify(before)}`,
+				"",
+				"## Runs with a signal since the last retro",
+				...runs.map(runEvidence),
+				"",
+				"## Confirmed incidents",
+				...Object.values(inbox.issues).filter((i) => i.incident?.status === "confirmed").map((i) => `- ${i.shortId}: ${i.incident!.summary}`),
+				"",
+				"## Current lessons",
+				...(await (await import("./lessons.ts")).lessons(config.stateDir)).map((l) => `- ${l}`),
+				"",
+			].join("\n");
+			await writeFile(join(logDir, "retro-evidence.md"), evidence);
+			const ledger = await this.decisions({ limit: 50 });
+			await writeFile(join(logDir, "decisions.jsonl"), decisionsJsonl(ledger.records));
+			const picked = await pickModel({ lanes: this.deps.lanes, models: this.deps.models, role: "retro", attempt: 1, avoidFamily: null, skip: () => null });
+			const model = picked.model;
+			if (model === null) throw new Error(`no model left for the retro agent: ${picked.skipped.join("; ") || "no login"}`);
+			const built = await buildPrompt({
+				here: config.here, role: "retro", round: 1, cid, branch, base: config.base, run: logDir, worktree, pr: null,
+				verifyCmd: "", portBase: config.cellPortStart, portSpan: config.cellPortSpan, repoSkillDirs: config.repoSkillDirs, skillsPath: config.skillsPath, index: config.indexAuto, log: (line) => this.deps.log?.(line),
+			});
+			const prompt = `${built.prompt}\n\nRead RUN_DIR/retro-evidence.md and RUN_DIR/decisions.jsonl. Runs since the last retro: ${runs.map((r) => r.cid).join(", ")}.`;
+			const conversationId = await this.root.commit(async (tx) => {
+				const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+				await configure(tx, conversation.id, { model, cwd: worktree, extensions: STEP_EXTENSIONS, tools: null, modelTools: null });
+				Object.assign(await tx.doc(StepDoc, conversation.id), { ticketId: cid, name: "retro-1", role: "retro", worktree, run: logDir, slot: 0 });
+				return conversation.id;
+			}, context);
+			const handle = await this.harness.conversation(conversationId as ConversationId, context);
+			if (handle === undefined) throw new Error("the retro agent conversation is missing");
+			const submission = await handle.submit({ type: "input", content: prompt, requestId: `retro:${stamp}` }, context);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const timeout = new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), config.agentTimeoutMs)));
+			const settled = await Promise.race([submission.wait(context), timeout]).finally(() => clearTimeout(timer));
+			if (settled === "timeout") { await handle.abort(context).catch(() => undefined); throw new Error("retro agent timed out"); }
+			if (settled.status !== "done") throw new Error(`retro agent failed: ${settled.reason ?? "failed"}`);
+			const usage = sumUsage(await this.harness.snapshot(UsageDoc, conversationId as ConversationId, context).catch(() => undefined));
+			if (usage !== null && usage.cost > config.retroBudgetUsd) return { skipped: true, reason: `retro over budget: $${usage.cost.toFixed(2)} > RETRO_BUDGET_USD ${config.retroBudgetUsd} (no PR opened)` };
+			const ahead = Number((await git(worktree, "rev-list", "--count", `refs/remotes/origin/${config.base}..HEAD`)).stdout.trim()) || 0;
+			if (ahead === 0) return { skipped: true, reason: "the retro agent proposed no changes" };
+			const changedFiles = (await git(worktree, "diff", "--name-only", `refs/remotes/origin/${config.base}...HEAD`)).stdout.split("\n").filter(Boolean);
+			const findings = await scanBranch(worktree, `refs/remotes/origin/${config.base}`);
+			if (findings.length > 0) {
+				await writeFile(join(logDir, "secrets.log"), `${formatFindings(findings)}\n`);
+				return { skipped: true, reason: `retro branch stopped by the secret scan (${findings.length} finding(s), secrets.log)` };
+			}
+			await push(worktree, branch);
+			const title = (await readFile(join(logDir, "retro-title.txt"), "utf8").catch(() => "")).trim() || `Retro: learning loop ${stamp}`;
+			const body = (await readFile(join(logDir, "retro-body.md"), "utf8").catch(() => "")).trim() || [
+				`Retro pass over ${runs.length} run(s): ${runs.map((r) => r.cid).join(", ")}.`, "",
+				`Before metrics: ${JSON.stringify(before)}`, "",
+				"Evidence: `runs/_retro/" + slug + "/retro-evidence.md` and `decisions.jsonl`.", "",
+				"This PR only edits agents/ and skills/; a human reviews and merges it.",
+			].join("\n");
+			const pr = await this.deps.gitHost.createDraft(worktree, config.base, branch, title, body);
+			if (config.prLabel) await this.deps.gitHost.addLabel(worktree, pr, config.prLabel).catch(() => undefined);
+			const next: RetroState = { lastRunAt: Date.now(), lastTicketIds: runs.map((r) => r.id), last: { at: Date.now(), branch, pr, before } };
+			await saveRetroState(config.stateDir, next);
+			await this.root.commit(async (tx) => {
+				await addDecision(tx, { ticket: null, run: null, step: null, phase: null, actor: "agent:retro", kind: "retro", decision: "pr-opened", summary: `${title} (${changedFiles.length} file(s): ${changedFiles.join(", ")})`, evidence: { pr, file: `runs/_retro/${slug}/retro-evidence.md` }, model: modelName(model), skills: built.skills, lane: chain(this.deps.lanes, "retro").map(modelName) });
+			}, context);
+			return { skipped: false, pr, branch, tickets: runs.map((r) => r.cid), changedFiles };
+		} finally {
+			if (container !== null && created) await removeContainer(container);
+			await repoLocked(async () => {
+				await git(config.repo, "worktree", "remove", "--force", worktree);
+				await rm(worktree, { recursive: true, force: true });
+				await git(config.repo, "worktree", "prune");
+			});
+		}
 	}
 
 	/**
@@ -989,6 +1258,7 @@ export class Factory {
 			mergeSync(inbox, synced.issues, synced.complete);
 			Object.assign(inbox, { environment: this.deps.config.sentry.environment, lastSync: Date.now(), lastError: null });
 		}, context);
+		await this.matchSentryIncidents();
 		return { issues: synced.issues.length, complete: synced.complete };
 	}
 

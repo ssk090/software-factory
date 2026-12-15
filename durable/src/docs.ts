@@ -147,8 +147,8 @@ export type Ticket = {
 	attachedApproval?: number | null;
 	/** The approval (its time) whose note the spec writer and the planner applied. */
 	noteApplied?: number | null;
-	/** What people said on the PR after the run (read once the PR is merged or closed). */
-	human?: { at: number; state: "OPEN" | "MERGED" | "CLOSED"; comments: string[]; reworked?: boolean } | null;	/** The tracker no longer has the ticket (deleted): a run cannot go on until it is back or replaced. */
+	/** What people said on the PR after the run (read once the PR is merged or closed), with merge metadata. */
+	human?: { at: number; state: "OPEN" | "MERGED" | "CLOSED"; comments: string[]; reworked?: boolean; mergeCommit?: string | null; prUrl?: string | null; branch?: string | null; mergedAt?: number | null; changedFiles?: string[] } | null;	/** The tracker no longer has the ticket (deleted): a run cannot go on until it is back or replaced. */
 	gone?: boolean;
 	/** Paused: the pipeline holds at its next phase and its model requests wait. `reason`: "you" or the budget. */
 	paused: { at: number; reason: string } | null;
@@ -288,9 +288,47 @@ export type Issue = {
 	permalink: string;
 	/** The last complete sync no longer listed it: resolved, ignored or archived in Sentry. */
 	gone: boolean;
+	/** The Sentry release (or last release) the issue was seen in, when Sentry gives it. */
+	release?: string;
+	/** A suggested factory-caused incident link: a person confirms or dismisses it (never auto-blamed). */
+	incident?: IncidentLink | null;
 	triage: "new" | "dismissed" | "ticketed";
 	ticketId: string | null;
 	triaged: number | null;
+};
+
+export type IncidentCandidate = {
+	ticketId: string;
+	cid: string;
+	pr: string | null;
+	branch: string | null;
+	mergeCommit: string | null;
+	mergedAt: number | null;
+	model: string | null;
+	skills: string[];
+	promptHash: string | null;
+	lane: string[];
+	reviewVerdict: "PASS" | "FIX" | null;
+	judgeScore: number | null;
+	changedFiles: string[];
+	reworked: boolean;
+	specGaps: string[];
+};
+export type IncidentMatch = { confidence: "exact-commit" | "file-overlap" | "text-mention"; matcher: string; files: string[]; matched: string };
+export type IncidentLink = {
+	ticketId: string;
+	cid: string;
+	pr: string | null;
+	confidence: IncidentMatch["confidence"];
+	matcher: string;
+	files: string[];
+	matched: string;
+	summary: string;
+	report: IncidentCandidate;
+	at: number;
+	status: "suggested" | "confirmed" | "dismissed";
+	decidedBy?: string;
+	decidedAt?: number;
 };
 
 export const SentryInbox = defineDoc<{

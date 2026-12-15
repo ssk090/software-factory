@@ -139,8 +139,8 @@ export class FakeGitHost implements GitHost {
 	async ready(_w: string, pr: string) {
 		this.log.push(`ready ${pr}`);
 	}
-	async state() {
-		return null;
+	async state(_worktree: string, branch: string) {
+		return this.states.get(branch) ?? null;
 	}
 	/** Open PRs the integrator sees (`listOpen`), and the calls it made. */
 	openPrs: { number: number; url: string; branch: string; base: string; title: string; draft: boolean; createdAt: string }[] = [];
@@ -150,18 +150,20 @@ export class FakeGitHost implements GitHost {
 		return this.openPrs.filter((pr) => options.includeDrafts === true || !pr.draft);
 	}
 	/** PR feedback per URL, and the calls to feedback(). */
-	readonly prFeedback = new Map<string, { state: "MERGED" | "CLOSED" | "OPEN"; comments: string[]; head?: string }>();
+	readonly prFeedback = new Map<string, { state: "MERGED" | "CLOSED" | "OPEN"; comments: string[]; head?: string; mergeCommit?: string }>();
+	/** PR states by branch or URL for `state()` (gc/retro). */
+	readonly states = new Map<string, "MERGED" | "CLOSED" | "OPEN">();
 	readonly feedbackLog: string[] = [];
 	async feedback(_w: string, pr: string) {
 		this.feedbackLog.push(pr);
 		const found = this.prFeedback.get(pr);
-		return found === undefined ? null : { ...found, head: found.head ?? null };
+		return found === undefined ? null : { ...found, head: found.head ?? null, mergeCommit: found.mergeCommit ?? null };
 	}
 }
 
 export const lanes: Lanes = {
 	lanes: { spec: ["faux/faux-1"], code: ["faux/faux-1"], review: ["faux/other-1"], judge: ["faux/other-1"] },
-	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review", integrate: "code", triage: "review", intent: "review" },
+	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review", retro: "spec", integrate: "code", triage: "review", intent: "review" },
 };
 
 const text = (message: Message | undefined) =>
@@ -206,6 +208,8 @@ export type Behaviour = {
 
 	/** Raw content of judge.json (a test of the judge's parser). */
 	judgeRaw?: string;
+	/** Bash the retro agent runs in the retro worktree (edit skills/agents and commit). */
+	retroScript?: string;
 	/** JSON written to RUN_DIR/task-graph.json by the planner. */
 	taskGraph?: unknown;
 	/** Files each sub-task id commits (sequential sub-agents). */
@@ -232,6 +236,7 @@ export type Behaviour = {
 	badHandoffStubborn?: boolean;
 	/** Old runs: no sidecar for roles that had only Markdown reports (code and fix still write theirs). */
 	legacyReports?: boolean;
+
 
 
 };
@@ -408,6 +413,7 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			const fixFile = typeof behaviour.coderCommit === "function" ? behaviour.coderCommit(fixTicket) : (behaviour.coderCommit ?? "file.txt");
 			return bash(`mkdir -p "$(dirname ${fixFile})"; echo fix >> ${fixFile} && git add ${fixFile} && git commit -qm "fix" && ${sidecar("fix")}true`);
 		}
+		if (prompt.includes("# Agent: retro")) return bash(behaviour.retroScript ?? "true");
 		if (prompt.includes("# Agent: intent")) {
 			const verdict = behaviour.intentVerdict ?? "HOLDS";
 			const n = Number(/intent-(\d+)\.md/.exec(prompt)?.[1] ?? "1");

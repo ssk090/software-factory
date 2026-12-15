@@ -8,6 +8,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { TaskId } from "@earendil-works/pi-durable";
 import { type Config, loadConfig } from "./config.ts";
+import type { DecisionRecord } from "./decisions.ts";
 import type { Ticket } from "./docs.ts";
 import { git, gitIdentity, run, useOriginUrl } from "./git.ts";
 import { GitHubCli } from "./github.ts";
@@ -55,6 +56,9 @@ const USAGE = `usage: ff <command>
   logs <ticket>              everything that happened to a ticket, oldest first
   lessons                    what the coordinator learned from failures (state/lessons.md)
   usage                      today's model spend and the rate limits
+  ledger [--ticket T] [--actor A] [--kind K] [--model M] [--from MS] [--to MS] [--q TEXT] [--jsonl]
+                             search the global decision ledger (or export JSONL)
+  retro                      run a retro pass over recent runs (RETRO=1); opens one draft PR for skills/agents edits
   sentry [sync]              production issues, by Fix first (sync: ask Sentry now)
   fix <sentry issue id>      make a ticket from a Sentry issue and plan its spec
   sprint                     your tasks in the current ClickUp sprint
@@ -465,6 +469,38 @@ async function main() {
 			console.log(`  branch ${t.branch}  worktree ${t.worktree}  run ${t.run}`);
 			for (const s of t.steps) console.log(`  ${s.name.padEnd(16)} ${s.status.padEnd(8)} ${s.model}${s.error ? `  ${s.error}` : ""}`);
 			return;
+		}
+		case "ledger": {
+			const value = (name: string) => {
+				const found = args.find((a) => a.startsWith(`${name}=`));
+				if (found !== undefined) return found.slice(name.length + 1);
+				const at = args.indexOf(name);
+				return at >= 0 ? args[at + 1] : undefined;
+			};
+			const query = new URLSearchParams();
+			for (const [param, flagName] of [["ticket", "--ticket"], ["actor", "--actor"], ["kind", "--kind"], ["model", "--model"], ["from", "--from"], ["to", "--to"], ["q", "--q"], ["limit", "--limit"]] as const) {
+				const v = value(flagName);
+				if (v !== undefined && v !== "") query.set(param, v);
+			}
+			const jsonl = args.includes("--jsonl");
+			if (jsonl) query.set("format", "jsonl");
+			if (jsonl) {
+				const up = await server(config);
+				if (up === null) fail("no factory is serving: start it with ff serve");
+				const r = await fetch(`${up.url}/api/decisions?${query}`, { headers: { "X-Factory-Token": up.token } });
+				if (!r.ok) fail(`ledger: HTTP ${r.status}`);
+				process.stdout.write(await r.text());
+				return;
+			}
+			const data = await readOnly(config, () => call<{ records: DecisionRecord[]; total: number }>(config, `/api/decisions?${query}`), (f) => f.decisions({ ticket: query.get("ticket") ?? undefined, actor: query.get("actor") ?? undefined, kind: query.get("kind") ?? undefined, model: query.get("model") ?? undefined, q: query.get("q") ?? undefined, from: Number(query.get("from")) || undefined, to: Number(query.get("to")) || undefined, limit: Number(query.get("limit")) || undefined }));
+			for (const d of data.records) console.log(`${new Date(d.at).toISOString().replace("T", " ").slice(0, 19)} ${(d.ticket ?? "-").padEnd(10)} ${d.actor.padEnd(16)} ${d.kind.padEnd(8)} ${d.decision.padEnd(14)} ${d.summary}`);
+			console.log(`${data.records.length} of ${data.total} decision(s)`);
+			return;
+		}
+		case "retro": {
+			const r = await call<{ skipped: boolean; reason?: string; pr?: string; branch?: string; tickets?: string[]; changedFiles?: string[] }>(config, "/api/retro", {});
+			if (r.skipped) return console.log(`retro skipped: ${r.reason ?? "nothing to learn"}`);
+			return console.log(`retro PR ${r.pr} (${r.branch}) from ${r.tickets?.join(", ")}; ${r.changedFiles?.length ?? 0} file(s): ${r.changedFiles?.join(", ")}`);
 		}
 		case "sentry": {
 			if (args[0] === "sync") {

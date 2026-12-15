@@ -2607,6 +2607,21 @@
             ><span class="label">Quality</span
             ><span id="n-quality" class="count muted"></span>
           </button>
+          <button data-tab="decisions" title="Decisions">
+            <svg
+              class="ic"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 6h16M4 12h16M4 18h10" /></svg
+            ><span class="label">Decisions</span
+            ><span id="n-decisions" class="count muted"></span>
+          </button>
           <button data-tab="settings" title="Settings">
             <svg
               class="ic"
@@ -2876,6 +2891,29 @@
                 </table>
               </section>
             </div>
+            <section class="card" id="tab-decisions" hidden>
+              <div class="bar">
+                <h2>Decision ledger</h2>
+                <span class="grow"></span>
+                <span id="decisions-note" class="muted"></span>
+              </div>
+              <div class="bar">
+                <input type="text" id="dec-ticket" placeholder="Ticket" aria-label="Filter by ticket" style="width: 110px" />
+                <input type="text" id="dec-actor" placeholder="Actor" aria-label="Filter by actor" style="width: 120px" />
+                <select id="dec-kind" aria-label="Filter by kind">
+                  <option value="">All kinds</option>
+                  <option>approve</option><option>revise</option><option>steer</option><option>pause</option><option>resume</option><option>stop</option><option>model</option><option>route</option><option>repair</option><option>verdict</option><option>judge</option><option>merge</option><option>rule</option><option>retro</option><option>incident</option><option>settings</option>
+                </select>
+                <input type="text" id="dec-q" placeholder="Search text" aria-label="Search decisions" style="width: 200px" />
+                <button class="act" id="dec-search">Search</button>
+                <button class="act" id="dec-jsonl">Export JSONL</button>
+              </div>
+              <table>
+                <thead><tr><th>Time</th><th>Actor</th><th>Kind</th><th>Ticket</th><th>Decision</th><th>Summary</th></tr></thead>
+                <tbody id="decisions-rows"></tbody>
+              </table>
+              <pre id="decision-detail" class="live" hidden></pre>
+            </section>
             <section class="card" id="tab-settings" hidden>
               <div class="bar">
                 <h2>Models for each agent</h2>
@@ -3375,6 +3413,7 @@
             "runs",
             "perf",
             "quality",
+            "decisions",
             "settings",
             "onboarding",
           ])
@@ -3383,6 +3422,7 @@
           if (tab === "sprint") loadSprint(false);
           if (tab === "perf") loadPerf();
           if (tab === "quality") loadQuality();
+          if (tab === "decisions") loadDecisions();
           if (tab === "onboarding") loadOnboarding();
           if (tab === "settings") loadSettings();
         });
@@ -3867,6 +3907,23 @@
                     { class: "muted" },
                     `${i.project} · ${i.culprit}${i.unhandled ? " · unhandled" : ""}${i.substatus ? ` · ${i.substatus}` : ""}`,
                   ),
+                  i.incident
+                    ? el(
+                        "div",
+                        { class: i.incident.status === "confirmed" ? "error" : "muted" },
+                        `${i.incident.summary} · ${i.incident.status}${i.incident.decidedBy ? ` by ${i.incident.decidedBy}` : ""}`,
+                        i.incident.status === "suggested"
+                          ? el(
+                              "span",
+                              {},
+                              " ",
+                              el("button", { class: "act sm", onclick: (e) => act(e.target, () => api(`/api/sentry/${i.id}/incident`, { action: "confirm" })) }, "Confirm cause"),
+                              " ",
+                              el("button", { class: "act sm", onclick: (e) => act(e.target, () => api(`/api/sentry/${i.id}/incident`, { action: "dismiss" })) }, "Dismiss cause"),
+                            )
+                          : null,
+                      )
+                    : null,
                 ),
                 el("td", { class: "num" }, i.events),
                 el("td", { class: "num" }, i.users),
@@ -4848,7 +4905,7 @@
             q.reviewRounds === null ? "–" : q.reviewRounds.toFixed(1);
           $("q-repairs").textContent = String(q.repairs);
           $("q-repairs-sub").textContent =
-            `${q.verifyFailures} failed checks · ${q.humanComments} human comments · ${q.humanRework} reworked`;
+            `${q.verifyFailures} failed checks · ${q.humanComments} human comments · ${q.humanRework} reworked · ${q.incidents ?? 0} confirmed incidents`;
           $("quality-rows").replaceChildren(
             ...q.rows.map((r) =>
               el(
@@ -4880,6 +4937,55 @@
           $("quality-note").className = "error";
         }
       }
+
+      // ---- Decisions: the global ledger, searchable and newest first ----
+      let decisionRecords = [];
+      async function loadDecisions() {
+        const q = new URLSearchParams();
+        for (const [id, param] of [["dec-ticket", "ticket"], ["dec-actor", "actor"], ["dec-kind", "kind"], ["dec-q", "q"]]) {
+          const value = $(id).value.trim();
+          if (value !== "") q.set(param, value);
+        }
+        q.set("limit", "100");
+        try {
+          const data = await api(`/api/decisions?${q}`);
+          decisionRecords = data.records || [];
+          $("decisions-note").textContent = `${decisionRecords.length} of ${data.total} decision(s)`;
+          $("decisions-note").className = "muted";
+          $("decisions-rows").replaceChildren(
+            ...decisionRecords.map((d) =>
+              el(
+                "tr",
+                { class: "click", onclick: () => { const pre = $("decision-detail"); pre.hidden = false; pre.textContent = JSON.stringify(d, null, 2); } },
+                el("td", {}, new Date(d.at).toLocaleString()),
+                el("td", {}, d.actor),
+                el("td", {}, el("span", { class: "chip sm" }, d.kind)),
+                el("td", {}, d.ticket || "-"),
+                el("td", {}, d.decision),
+                el("td", {}, d.summary),
+              ),
+            ),
+          );
+          if (decisionRecords.length === 0) $("decisions-rows").replaceChildren(empty(6, "No decisions match these filters."));
+        } catch (e) {
+          $("decisions-note").textContent = e.message;
+          $("decisions-note").className = "error";
+        }
+      }
+      $("dec-search").addEventListener("click", () => loadDecisions());
+      $("dec-q").addEventListener("keydown", (e) => { if (e.key === "Enter") loadDecisions(); });
+      $("dec-jsonl").addEventListener("click", async () => {
+        const q = new URLSearchParams({ format: "jsonl", limit: "500" });
+        for (const [id, param] of [["dec-ticket", "ticket"], ["dec-actor", "actor"], ["dec-kind", "kind"], ["dec-q", "q"]]) {
+          const value = $(id).value.trim();
+          if (value !== "") q.set(param, value);
+        }
+        const r = await fetch(`/api/decisions?${q}`);
+        const text = await r.text();
+        const blob = new Blob([text], { type: "application/x-ndjson" });
+        const a = el("a", { href: URL.createObjectURL(blob), download: "decisions.jsonl" });
+        document.body.append(a); a.click(); a.remove();
+      });
 
       // ---- Performance: CPU, memory, agents, tokens and first-token time, from /api/performance ----
       let perf = null,
@@ -6355,6 +6461,14 @@
             ),
           );
         if (t.blocked) box.push(el("div", { class: "error" }, t.blocked));
+        if (data.incident)
+          box.push(
+            el(
+              "div",
+              { class: data.incident.status === "confirmed" ? "error" : "notice" },
+              `Incident link (${data.incident.confidence}, ${data.incident.status}): ${data.incident.summary}`,
+            ),
+          );
         if (data.budget) {
           const b = data.budget;
           const input = el("input", { type: "number", min: "0", step: "0.5", value: String(b.limit || ""), "aria-label": "Ticket budget in USD", style: "width: 90px" });
@@ -6383,7 +6497,6 @@
                 },
                 "Set budget",
               ),
-              ),
             ),
           );
         }
@@ -6406,11 +6519,10 @@
                 (others.length > 0
                   ? ` · other active claims: ${others.map((c) => `${c.cid} ${c.repo}:${c.paths.slice(0, 2).join(" ")}`).slice(0, 6).join("; ")}`
                   : ""),
-              ),
-              el("span", { class: "grow" }),
             ),
           );
         }
+
         const buttons = el("div", { class: "bar" });
         const DONE = {
           pause: "paused",

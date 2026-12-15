@@ -103,6 +103,19 @@ describe("server", { timeout: 60_000 }, () => {
 		assert.equal(reset.aliases.plan, "spec");
 	});
 
+	it("Decision ledger API lists, filters and exports JSONL, and retro reports RETRO=0", async () => {
+		const ledger = await (await fetch(`${url}/api/decisions?limit=5`)).json();
+		assert.ok(Array.isArray(ledger.records));
+		assert.equal(typeof ledger.total, "number");
+		const filtered = await (await fetch(`${url}/api/decisions?kind=route&limit=5`)).json();
+		assert.ok(filtered.records.every((d: { kind: string }) => d.kind === "route"));
+		const jsonl = await (await fetch(`${url}/api/decisions?format=jsonl&limit=3`)).text();
+		if (ledger.total > 0) assert.ok(jsonl.trim().split("\n").length <= 3);
+		const retro = await (await post("/api/retro", {})).json();
+		assert.equal(retro.skipped, true);
+		assert.match(retro.reason, /RETRO=0/);
+	});
+
 	it("Prompt API starts a local prompt ticket with an image attachment, and the GitHub issues endpoint answers", async () => {
 		const response = await post("/api/prompt", {
 			text: "The submit button is broken.",
@@ -142,6 +155,7 @@ describe("server", { timeout: 60_000 }, () => {
 		const removed = await (await post("/api/knowledge", { action: "remove", id: "refund-policy" })).json();
 		assert.equal(removed.removed, true);
 		assert.deepEqual(removed.documents, []);
+
 
 	});
 
