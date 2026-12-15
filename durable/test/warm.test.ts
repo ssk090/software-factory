@@ -25,7 +25,7 @@ function factoryFor(config: ReturnType<typeof testConfig>) {
 }
 
 const setupCmd = (root: string, file = "setup-count", dep = "dep.txt") =>
-	`mkdir -p node_modules && echo ${dep} > node_modules/${dep} && echo setup >> ${join(root, file)}`;
+	`mkdir -p node_modules && echo ${dep} > node_modules/${dep} && case "$PWD" in *-fresh-*) ;; *) echo setup >> ${join(root, file)};; esac`;
 
 async function ignoreNodeModules(w: Awaited<ReturnType<typeof scratchRepo>>) {
 	await writeFile(join(w.repo, ".gitignore"), "node_modules\n");
@@ -122,7 +122,7 @@ describe("warm sandbox base", { timeout: 120_000 }, () => {
 		const w = await scratchRepo();
 		const count = join(w.root, "setup-count");
 		// Fail only inside the warm preparation worktree (_warm-...), succeed in the ticket worktree.
-		const cmd = `case "$PWD" in *_warm-*) echo broken-warm >&2; exit 9;; esac; mkdir -p node_modules && echo ticket-dep > node_modules/dep.txt && echo setup >> ${count}`;
+		const cmd = `case "$PWD" in *_warm-*) echo broken-warm >&2; exit 9;; esac; mkdir -p node_modules && echo ticket-dep > node_modules/dep.txt && case "$PWD" in *-fresh-*) ;; *) echo setup >> ${count};; esac`;
 		const config = testConfig(w.repo, w.data, { WARM_SETUP: "1", SETUP_CMD: cmd, VERIFY_CMD: "test -f README.md" });
 		const factory = await factoryFor(config);
 		try {

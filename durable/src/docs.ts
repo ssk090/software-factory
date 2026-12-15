@@ -88,9 +88,19 @@ export function addEvent(ticket: Ticket, event: Pick<TicketEvent, "kind" | "text
 	if (events.length > MAX_EVENTS) events.splice(0, events.length - MAX_EVENTS);
 }
 
+/** A file or image attached to a prompt ticket, saved under RUN_DIR/attachments/. */
+export type TicketAttachment = { name: string; path: string; kind: "image" | "text" | "file"; mime?: string; size: number };
+
+/** Where a ticket came from. Sentry issues, prompt tickets and GitHub issues are recorded; ClickUp has none. */
+export type TicketSource =
+	| { kind: "sentry"; issueId: string; shortId: string; permalink: string }
+	| { kind: "prompt"; requester?: string; clickupId?: string; clickupUrl?: string }
+	| { kind: "github"; repo: string; number: number; url: string; labels?: string[]; assignee?: string | null };
+
 export type TicketState =
 	| "queued" // waiting for a free slot (MAX_PARALLEL)
 	| "running"
+	| "waiting_triage" // triage READY; you accept it before the spec starts
 	| "waiting_approval" // spec posted; you approve on the dashboard or move the ticket to S_APPROVED
 	| "blocked" // failed or needs answers; `blocked` says why
 	| "in_review" // PR open for a human
@@ -113,7 +123,7 @@ export type Ticket = {
 	slot: number | null;
 	specStatus: "READY" | "NEEDS_INPUT" | null;
 	approved: { at: number; note: string } | null;
-	verify: { round: number; ok: boolean; log: string }[];
+	verify: { round: number; ok: boolean; log: string; ms?: number }[];
 	reviews: { round: number; verdict: "PASS" | "FIX"; file: string }[];
 	pr: string | null;
 	/** The draft PRs the factory opened in backend repos (BACKEND_REPOS), by repo name. */
@@ -127,8 +137,12 @@ export type Ticket = {
 	 * from it instead of starting over; `--fresh` starts over.
 	 */
 	resume: JsonObject | null;
-	/** Where the ticket came from, when the factory made it (a Sentry issue). */
-	source: { kind: "sentry"; issueId: string; shortId: string; permalink: string } | null;
+	/** Where the ticket came from: a Sentry issue, a prompt ticket or a GitHub issue. */
+	source: TicketSource | null;
+	/** Files attached to a prompt ticket (local path under RUN_DIR). */
+	attachments?: TicketAttachment[];
+	/** Who asked for a prompt ticket, when known. */
+	requester?: string;
 	/** The approval (its time) whose spec.md and plan.md are attached to the tracker's ticket. */
 	attachedApproval?: number | null;
 	/** The approval (its time) whose note the spec writer and the planner applied. */
@@ -145,13 +159,32 @@ export type Ticket = {
 	/** Your model for a role on this ticket (role -> "<provider>/<model>"): first in that role's chain. */
 	models?: Record<string, string>;
 	/** Jev's routing for this ticket: where each chain starts, and what Jev said (null: no Jev). */
-	route?: { start: number; jev: string | null } | null;
+	route?: { start: number; jev: string | null; family?: string | null; consequence?: number | null; complexity?: number | null } | null;
+	/** Ticket type from Jev or triage: bug, feature or chore (drives what phases apply). */
+	type?: "bug" | "feature" | "chore" | null;
+	/** Triage result, when the optional triage phase ran. */
+	triage?: {
+		status: "READY" | "NEEDS_INPUT" | null;
+		type: "bug" | "feature" | "chore" | null;
+		risk?: string | null;
+		accepted?: { at: number; by: string } | null;
+	} | null;
+	/** The scheduled trigger that made this ticket, if any. */
+	trigger?: { name: string; kind?: string; budgetUsd?: number; hash?: string; skipGate?: boolean } | null;
+	/** Optional per-ticket model spend cap in USD (0 or unset: none). */
+	budgetUsd?: number;
+	/** Accept a READY triage report without waiting for a person (ff run --yes, config). */
+	triageAutoAccept?: boolean;
 	/** The run waits at "Select models" until you confirm the models (the dashboard's switch). */
 	pickModels?: boolean;
 	/** You confirmed the models for this run. */
 	modelsChosen?: boolean;
 	/** What happened, oldest first (at most MAX_EVENTS). Tickets from before events have none. */
 	events: TicketEvent[];
+	/** Context7 docs_search queries used by this ticket (capped by CONTEXT7_MAX_QUERIES). */
+	docsQueries?: number;
+	/** The validated machine report of each stage step, by step name (handoffs.ts). */
+	handoffs?: Record<string, JsonObject>;
 	created: number;
 	updated: number;
 };
@@ -179,6 +212,11 @@ export const newTicket = (id: string): Ticket => ({
 	steps: [],
 	resume: null,
 	source: null,
+	type: null,
+	triage: null,
+	trigger: null,
+	attachments: [],
+
 	paused: null,
 	events: [],
 	created: 0,
