@@ -8,6 +8,7 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { backendsDir } from "./backends.ts";
 import { StepDoc } from "./docs.ts";
 import { inside } from "./env.ts";
+import { type CatalogRepo, repoMap } from "./repos.ts";
 import { deliverSkills, readAgentFile, stepSkills } from "./skills.ts";
 import { steBlock, stePrompt, steRoles } from "./ste.ts";
 
@@ -103,8 +104,12 @@ export async function buildPrompt(options: {
 	/** The code index is on (INDEX_AUTO): tell the agent how to search it. */
 	index?: boolean;
 	/** The ticket's backend worktrees (BACKEND_REPOS), and the branch they were cut from. */
-	backends?: readonly { name: string; path: string }[];
+	backends?: readonly { name: string; path: string; base?: string }[];
 	backendBase?: string;
+	/** The REPOS_FILE catalog: UI and backend repos with their layers and purposes. */
+	repos?: readonly CatalogRepo[];
+	/** RUN_DIR/context.md exists (the cross-repo context pack written before the spec). */
+	context?: boolean;
 	log: (line: string) => void;
 }): Promise<{ prompt: string; skills: string[] }> {
 	const { header, body } = await readAgentFile(options.here, options.role);
@@ -121,13 +126,17 @@ export async function buildPrompt(options: {
 	const ste = steRoles().has(options.role) ? `\n${stePrompt()}\n\nThe factory checks every prose file you write against these rules. A write that breaks a hard rule is blocked, and the block names each fault. Text in code blocks (also Mermaid) is not checked.\n` : "";
 	const backends = options.backends ?? [];
 	const backendLine = backends.length === 0 ? "" : `
-Backend repos: ${backends.map((b) => `${b.name}=${b.path}`).join(" ")}. Each is a worktree on branch ${options.branch}, cut from origin/${options.backendBase}. Read them when the ticket touches an API, a DTO, a message or the database. A reader only reads them. A writer changes a backend repo only when plan.md names it on a Repos: line, and commits there on the same branch. When one listed repo is a git submodule of another, change it in its own worktree, never inside the submodule. The factory pushes each changed repo and opens its PR.
+Backend repos: ${backends.map((b) => `${b.name}=${b.path} (base ${b.base ?? options.backendBase})`).join(" ")}. Each is a worktree on branch ${options.branch}, cut from its origin base. Read the UI and backend repos before deciding where the change belongs; do not assume a backend just because the ticket mentions a service. A reader only reads them. A writer changes a backend repo only when plan.md names it on a Repos: line, and commits there on the same branch. When one listed repo is a git submodule of another, change it in its own worktree, never inside the submodule. The factory pushes each changed repo and opens its PR.
+`;
+	const repos = options.repos ?? [];
+	const repoLine = repos.length === 0 ? "" : `
+Repositories in this factory: ${repoMap(repos)}. Search all of them with ff index search --all "<query>"; the spec names the repository or repositories the change belongs to.
 `;
 	const prompt = `${body.trim()}
-${skills}${ste}${options.lessons ?? ""}${backendLine}
+${skills}${ste}${options.lessons ?? ""}${repoLine}${backendLine}
 Isolation: you are one of several agents working on different tickets at the same time, each in its own git worktree. Work only in your cwd (this ticket's worktree on branch ${options.branch}) and RUN_DIR. Do not read or change other worktrees. Do not use git stash (one stash is shared by every worktree), and do not create, switch, move or delete branches or tags: a git hook refuses it. A server or container you start must use ports PORT_BASE to PORT_BASE+${options.portSpan - 1} (PORT_BASE=${options.portBase}, PORT is set to it) and the compose project in COMPOSE_PROJECT_NAME, and you must stop it before you finish.
 
-Context: RUN_DIR=${options.run} TICKET=${options.cid} BASE=origin/${options.base} ROUND=${options.round} PR=${options.pr ?? "none yet"} VERIFY_CMD=${options.verifyCmd || "<none, use the repo documented checks>"}.${options.index ? ` Before walking files, search the code index: ff index search "<what you need>" answers with path:line hits (--k N for more, ff index map for the repo map).` : ""} Do your job now.`;
+Context: RUN_DIR=${options.run} TICKET=${options.cid} BASE=origin/${options.base} ROUND=${options.round} PR=${options.pr ?? "none yet"} VERIFY_CMD=${options.verifyCmd || "<none, use the repo documented checks>"}.${options.index ? ` Before walking files, search the code index: ff index search "<what you need>" answers with path:line hits (--k N for more, ff index map for the repo map).${repos.length > 0 ? ` For every UI and backend repo in the factory, use ff index search --all "<what you need>" (--repo <name> for one; ff index repos lists them; ff index map --repo <name> for a repo map).` : ""}` : ""}${options.context ? ` Read RUN_DIR/context.md first: it has the repository map and cross-repo leads (hybrid index and code-review-graph) for this ticket.` : ""} Do your job now.`;
 	return { prompt, skills: stepSkills(header, ticketMd) };
 }
 

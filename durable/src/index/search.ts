@@ -113,6 +113,16 @@ export async function searchIndex(
 	query: string,
 	hints: { k?: number; path?: string; log?: (line: string) => void } = {},
 ): Promise<SearchResult> {
+	return searchIndexById(options, await repoIdOf(root), query, hints);
+}
+
+/** Search one index store by repoId: the multi-repo catalog and a scoped ticket search share this path. */
+export async function searchIndexById(
+	options: IndexOptions,
+	repoId: string,
+	query: string,
+	hints: { k?: number; path?: string; log?: (line: string) => void } = {},
+): Promise<SearchResult> {
 	const started = Date.now();
 	const empty: SearchResult = {
 		hits: [],
@@ -120,7 +130,6 @@ export async function searchIndex(
 		rootHash: null,
 		updatedAt: null,
 	};
-	const repoId = await repoIdOf(root);
 	const { store, fellBack } = await indexStoreFor(options, repoId);
 	const entry = await loaded(store);
 	if (entry === null) return { ...empty, meta: { ...empty.meta, totalMs: Date.now() - started, note: "no index yet: run ff index build" } };

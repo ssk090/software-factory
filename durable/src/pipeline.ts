@@ -32,9 +32,11 @@ import {
 } from "@earendil-works/pi-durable";
 import { backendCache, type BackendPr, backendsDir, backendTree, commitsAhead, plannedRepos, prepareBackend, pushBackend, uncommitted } from "./backends.ts";
 import type { Config } from "./config.ts";
+import { writeTicketContext } from "./context.ts";
 import { addEvent, type JudgeReport, type Revision, StepDoc, type StepRecord, type StepUsage, type Ticket, TicketDoc, type TicketEvent, TicketIndex } from "./docs.ts";
 import { containerName, type EnvFactory, ensureContainer, removeContainer } from "./env.ts";
 import { branchName, cellEnv, currentBranch, type GitIdentity, freezeTests, git, gitOk, head, prepareWorktree, push, run, testsKept, writeGuardHooks } from "./git.ts";
+import { writeIndexCatalog } from "./index/catalog.ts";
 import { indexScope, loadIndexOptions } from "./index/options.ts";
 import { scheduleIndexUpdate } from "./index/sync.ts";
 import { learn, learnedVerify, learnVerify, readLessons } from "./lessons.ts";
@@ -639,6 +641,8 @@ export function createPipeline(deps: PipelineDeps) {
 			index: config.indexAuto,
 			backends: await backendsOf(ticket),
 			backendBase: config.backendBase,
+			repos: config.repos,
+			context: config.repos.length > 0,
 			log: (line) => log(ticket, line),
 		});
 		// What the step got, for the scoreboard: a prompt or model change is then a different attempt.
@@ -847,10 +851,10 @@ export function createPipeline(deps: PipelineDeps) {
 	};
 	/** The ticket's backend worktrees that exist (a repo that could not be cloned has none). */
 	const backendsOf = async (ticket: Ticket) => {
-		const out: { name: string; path: string }[] = [];
+		const out: { name: string; path: string; base: string }[] = [];
 		for (const b of config.backends) {
 			const path = backendTree(ticket.worktree!, b.name);
-			if (await exists(path)) out.push({ name: b.name, path });
+			if (await exists(path)) out.push({ name: b.name, path, base: b.base ?? config.backendBase });
 		}
 		return out;
 	};
@@ -868,11 +872,12 @@ export function createPipeline(deps: PipelineDeps) {
 			const tree = backendTree(ticket.worktree!, b.name);
 			if (!(await exists(tree))) continue;
 			if (await uncommitted(tree)) await note(runtime, context, ticket.id, { kind: "git", level: "warn", text: `Backend repo ${b.name} has changes that are not committed: the factory pushes commits only` });
-			if ((await commitsAhead(tree, config.backendBase)) === 0) continue;
+			const base = b.base ?? config.backendBase;
+			if ((await commitsAhead(tree, base)) === 0) continue;
 			if ((await currentBranch(tree)) !== ticket.branch) throw new Blocked(`the ${b.name} worktree left branch ${ticket.branch}`);
 			if (!planned.includes(b.name)) await note(runtime, context, ticket.id, { kind: "guard", level: "warn", text: `Backend repo ${b.name} changed, but plan.md does not name it on its Repos: line` });
 			const tracking = `refs/remotes/origin/${ticket.branch}`;
-			const since = (await git(tree, "rev-parse", "-q", "--verify", tracking)).code === 0 ? tracking : `refs/remotes/origin/${config.backendBase}`;
+			const since = (await git(tree, "rev-parse", "-q", "--verify", tracking)).code === 0 ? tracking : `refs/remotes/origin/${base}`;
 			const unneeded = await unneededFiles(tree, since, await keptOnPurpose(ticket.run!));
 			if (unneeded.length > 0) {
 				throw new Repairable("scope", `the push of ${b.name} stopped: ${unneeded.length} file(s) the ticket does not need`, `REPO=${tree}\nSINCE=${since}\n\n${formatUnneeded(unneeded)}`);
@@ -892,7 +897,7 @@ export function createPipeline(deps: PipelineDeps) {
 			if (pr === null) {
 				const title = await scrub(runtime, context, ticket, "the backend PR title", (await readText(join(ticket.run!, "pr-title.txt"))).trim() || ticket.title);
 				const body = await scrub(runtime, context, ticket, "the backend PR body", `The ${b.name} part of ${ticket.cid}: ${ticket.url}\n\n${await readText(join(ticket.run!, "pr-body.md"))}`);
-				pr = await gitHost.createDraft(tree, config.backendBase, ticket.branch!, title, body, b.slug);
+				pr = await gitHost.createDraft(tree, base, ticket.branch!, title, body, b.slug);
 				if (config.prLabel) await gitHost.addLabel(tree, pr, config.prLabel).catch((e) => log(ticket, `label: ${message(e)}`));
 			}
 			prs.push({ repo: b.name, pr });
@@ -1036,7 +1041,7 @@ export function createPipeline(deps: PipelineDeps) {
 			for (const b of config.backends) {
 				const cache = backendCache(config.dataDir, b.name);
 				try {
-					await prepareBackend({ cache, url: b.url, base: config.backendBase, branch: ticket.branch!, tree: backendTree(ticket.worktree!, b.name), fresh: task.input.fresh });
+					await prepareBackend({ cache, url: b.url, base: b.base ?? config.backendBase, branch: ticket.branch!, tree: backendTree(ticket.worktree!, b.name), fresh: task.input.fresh });
 					caches.push(cache);
 				} catch (error) {
 					await note(runtime, context, ticket.id, { kind: "git", level: "warn", text: `Backend repo ${b.name} skipped: ${message(error)}` });
@@ -1057,7 +1062,13 @@ export function createPipeline(deps: PipelineDeps) {
 			log(ticket, `worktree ${how} on ${ticket.branch}`);
 			// The repo's own index (the code every ticket is cut from), refreshed in the background: the
 			// fetch above may have moved the base branch. Ticket indexes seed from it (step start).
-			if (config.indexAuto) scheduleIndexUpdate(loadIndexOptions(process.env, config.indexDir), config.repo, (line) => deps.log(line));
+			// With REPOS_FILE, refresh every catalog repo and its catalog.json so agents can search
+			// the UI and backend repos together (ff index search --all).
+			const indexOptions = loadIndexOptions(process.env, config.indexDir);
+			if (config.repos.length > 0) {
+				await writeIndexCatalog(indexOptions, config.repos, (line) => deps.log(line)).catch((error) => deps.log(`index catalog: ${message(error)}`));
+				if (config.indexAuto) for (const repo of config.repos) scheduleIndexUpdate(indexOptions, repo.path, (line) => deps.log(line));
+			} else if (config.indexAuto) scheduleIndexUpdate(indexOptions, config.repo, (line) => deps.log(line));
 			await note(runtime, context, ticket.id, { kind: "git", text: `Worktree ${how} on ${ticket.branch}` });
 			// A run after one that was stopped or blocked continues where that one was.
 			if (ticket.resume !== null && !task.input.fresh) {
@@ -1079,6 +1090,15 @@ export function createPipeline(deps: PipelineDeps) {
 			await advance(task, runtime, context, { phase: build ? "setup" : "spec", polls: 0 });
 		},
 		spec: async (task, runtime, context) => {
+			const before = await ticketOf(task, runtime, context);
+			if (config.repos.length > 0) {
+				try {
+					const { run, worktree } = paths(before);
+					await writeTicketContext({ config, cid: before.cid, title: before.title, run, worktree, backends: await backendsOf(before), log: (line) => log(before, line) });
+				} catch (error) {
+					log(before, `context: ${message(error)}`);
+				}
+			}
 			if (!(await runAgent(task, runtime, context, "spec", 1))) return;
 			let ticket = await ticketOf(task, runtime, context);
 			await steCheck(runtime, context, ticket, "spec.md", latestDone(ticket, "spec")!, "spec");

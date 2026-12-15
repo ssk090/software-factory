@@ -3,6 +3,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type BackendRepo, parseBackends } from "./backends.ts";
+import { type CatalogRepo, loadRepoCatalog } from "./repos.ts";
 
 export type Statuses = {
 	readonly todo: string;
@@ -31,6 +32,14 @@ export type Config = {
 	readonly runtimeCheck: boolean;
 	/** More repos a ticket reads and changes next to REPO (BACKEND_REPOS="name=url ..."). */
 	readonly backends: readonly BackendRepo[];
+	/** Every repo the factory can search (REPOS_FILE), UI and backend with layer and purpose. */
+	readonly repos: readonly CatalogRepo[];
+	/** The resolved REPOS_FILE path (empty when no catalog is set). */
+	readonly reposFile: string;
+	/** GRAPH_CONTEXT=1: ask the code-review-graph MCP server for cross-repo context before the spec. */
+	readonly graphContext: boolean;
+	/** CODE_REVIEW_GRAPH_CMD: the code-review-graph executable (default: on PATH). */
+	readonly graphCommand: string;
 	readonly backendBase: string;
 	/** Run in each changed backend repo before its push (empty: none). */
 	readonly backendVerifyCmd: string;
@@ -121,6 +130,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 	const home = homedir();
 	const sandbox = (env.SANDBOX || "docker").trim();
 	if (sandbox !== "docker" && sandbox !== "none") throw new Error(`SANDBOX must be docker or none, got ${sandbox}`);
+	const reposDir = resolve(env.REPOS_DIR || join(home, "Documents/work"));
+	const reposFile = (env.REPOS_FILE ?? "").trim();
+	const repos = reposFile === "" ? [] : loadRepoCatalog(resolve(here, reposFile), reposDir);
 	const clickup = {
 		token: env.CLICKUP_TOKEN ?? "",
 		teamId: env.CLICKUP_TEAM_ID ?? "",
@@ -144,7 +156,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		setupCmd: env.SETUP_CMD ?? "",
 		verifyCmd: env.VERIFY_CMD ?? "",
 		runtimeCheck: flag(env.RUNTIME_CHECK, false),
-		backends: parseBackends(env.BACKEND_REPOS),
+		backends: parseBackends(env.BACKEND_REPOS).map((b) => {
+			const base = repos.find((r) => r.name === b.name)?.base ?? "";
+			return base === "" ? b : { ...b, base };
+		}),
+		repos,
+		reposFile: reposFile === "" ? "" : resolve(here, reposFile),
+		graphContext: flag(env.GRAPH_CONTEXT, false),
+		graphCommand: (env.CODE_REVIEW_GRAPH_CMD || "code-review-graph").trim(),
 		backendBase: env.BACKEND_BASE || "develop",
 		backendVerifyCmd: env.BACKEND_VERIFY_CMD ?? "",
 		statuses: {

@@ -50,7 +50,11 @@ export const indexDirOf = (options: IndexOptions, repoId: string): string =>
  * paths. The slug is the remote's name, so a folder reads "software-factory-3f2a1c…", not a temp name.
  */
 export async function repoIdOf(root: string): Promise<string> {
-	const url = (await run("git", ["-C", root, "remote", "get-url", "origin"])).stdout.trim();
+	// ORIGIN_URL (GIT_CONFIG_PARAMETERS) points REPO's remote at an SSH alias for fetch/push. It must
+	// not rename every repo in the catalog: identity comes from the checkout's own origin URL, the
+	// same URL a ticket's worktree of that repo has.
+	const { GIT_CONFIG_PARAMETERS: _origin, ...env } = process.env;
+	const url = (await run("git", ["-C", root, "remote", "get-url", "origin"], { env })).stdout.trim();
 	const key = url !== "" ? url : await realpath(root).catch(() => root);
 	const slug = url !== "" ? url.replace(/\.git$/, "").split(/[/\\:]+/).filter((part) => part !== "").pop() ?? "" : "";
 	const base = (slug !== "" ? slug : basename(root)).replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 30) || "repo";
@@ -305,10 +309,10 @@ const chains = new Map<string, { chain: Promise<void>; lastEnd: number }>();
  * first update seeds from the repo index, so it waits for the repo's update when one is queued.
  */
 export function scheduleIndexUpdate(options: IndexOptions, root: string, log: (line: string) => void, flags: ScheduleFlags = {}): void {
-	const key = `${options.dir}|${options.scope}`;
+	const key = `${options.dir}|${options.scope}|${root}`;
 	const entry = chains.get(key) ?? { chain: Promise.resolve(), lastEnd: 0 };
 	chains.set(key, entry);
-	const seed = flags.seedRoot !== undefined ? chains.get(`${options.dir}|`)?.chain ?? Promise.resolve() : Promise.resolve();
+	const seed = flags.seedRoot !== undefined ? chains.get(`${options.dir}||${flags.seedRoot}`)?.chain ?? Promise.resolve() : Promise.resolve();
 	entry.chain = entry.chain.then(async () => {
 		await seed;
 		if (Date.now() - entry.lastEnd < options.minIntervalMs) return;

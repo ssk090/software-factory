@@ -1,30 +1,23 @@
 {
-  "_help": "Which model each agent role runs on: \"<provider>/<model>\" from pi-ai's catalog, preferred first. A step whose model fails (after the provider's own retries) moves to the next entry. Entries without a login (the provider's API key, e.g. ANTHROPIC_API_KEY) are skipped. review does not use the coder's model family and the judge does not use the reviewer's. aliases: roles that share another role's chain. coordinate: the coordinator, called when a check fails or a push is refused, on Sonnet 5.5 first.",
+  "_help": "Which model each agent role runs on: \"<provider>/<model>\" from pi-ai's catalog, preferred first. A step whose model fails (after the provider's own retries) moves to the next entry. Entries without a login (the provider's API key, e.g. ANTHROPIC_API_KEY) are skipped. review does not use the coder's model family and the judge does not use the reviewer's. aliases: roles that share another role's chain. coordinate: the coordinator, called when a check fails or a push is refused, on Sonnet 5.5 first. One entry per lane: Jev's start index picks an entry, so a single entry means every ticket runs this model.",
   "lanes": {
     "spec": [
-      "anthropic/claude-opus-5-5",
-      "openai/gpt-6.1-sol"
+      "opencode/deepseek-v4.1-flash"
     ],
     "code": [
-      "anthropic/claude-sonnet-5-5",
-      "anthropic/claude-opus-5-5",
-      "openai/gpt-6.1-sol"
+      "opencode/deepseek-v4.1-flash"
     ],
     "review": [
-      "openai/gpt-6.1-sol",
-      "anthropic/claude-opus-5-5"
+      "opencode/deepseek-v4.1-flash"
     ],
     "judge": [
-      "anthropic/claude-opus-5-5",
-      "openai/gpt-6.1-sol"
+      "opencode/deepseek-v4.1-flash"
     ],
     "coordinate": [
-      "anthropic/claude-sonnet-5-5",
-      "anthropic/claude-opus-5-5"
+      "opencode/deepseek-v4.1-flash"
     ],
     "pr-summary": [
-      "anthropic/claude-haiku-5-5",
-      "anthropic/claude-sonnet-5-5"
+      "opencode/deepseek-v4.1-flash"
     ]
   },
   "aliases": {

@@ -1,0 +1,195 @@
+{
+  "_help": "Repository catalog for the software factory. REPOS_FILE points at this file and REPOS_DIR (default ~/Documents/work) holds the local checkouts; each path is relative to REPOS_DIR unless absolute. base overrides BACKEND_BASE for that repo (default: BACKEND_BASE). layer/language/purpose describe the repo for cross-repo context and bug triage. source is where the repo was found: local checkout, changelog-services config, or the GitHub org.",
+  "repos": [
+    {
+      "name": "chip1-webui",
+      "layer": "UI",
+      "language": "TypeScript",
+      "purpose": "Chip1 Web application",
+      "url": "git@github.com-altir:altirllc/chip1-webui.git",
+      "path": "chip1-webui",
+      "source": "local"
+    },
+    {
+      "name": "chip1-transaction",
+      "layer": "Backend",
+      "language": "Java",
+      "purpose": "Transaction service (sales orders, invoices etc.)",
+      "url": "git@github.com-altir:altirllc/chip1-transaction.git",
+      "path": "chip1-transaction",
+      "source": "local"
+    },
+    {
+      "name": "chip1-account",
+      "layer": "Backend",
+      "language": "Java",
+      "purpose": "Account service (api-hub consumer)",
+      "url": "git@github.com-altir:altirllc/chip1-account.git",
+      "path": "chip1-account",
+      "source": "local"
+    },
+    {
+      "name": "chip1-part",
+      "layer": "Backend",
+      "language": "Java",
+      "purpose": "Parts service (api-hub consumer)",
+      "url": "git@github.com-altir:altirllc/chip1-part.git",
+      "path": "chip1-part",
+      "source": "local"
+    },
+    {
+      "name": "chip1-api-hub",
+      "layer": "Backend (shared)",
+      "language": "Java",
+      "purpose": "Source of truth for API models, DTOs and swagger YAML",
+      "url": "git@github.com-altir:altirllc/chip1-api-hub.git",
+      "path": "chip1-api-hub",
+      "source": "local"
+    },
+    {
+      "name": "chip1-common",
+      "layer": "Backend (shared)",
+      "language": "Java",
+      "purpose": "Shared backend components",
+      "url": "git@github.com-altir:altirllc/chip1-common.git",
+      "path": "chip1-common",
+      "source": "local"
+    },
+    {
+      "name": "chip1-db-change-management",
+      "layer": "Backend (DB)",
+      "language": "Python",
+      "purpose": "Chip1 database change management",
+      "url": "git@github.com-altir:altirllc/chip1-db-change-management.git",
+      "path": "chip1-db-change-management",
+      "source": "local"
+    },
+    {
+      "name": "chip1-reports",
+      "layer": "Backend",
+      "language": "Java",
+      "purpose": "Chip1 Reports service",
+      "url": "git@github.com-altir:altirllc/chip1-reports.git",
+      "path": "chip1-reports",
+      "source": "local"
+    },
+    {
+      "name": "chip1-outreach-agent",
+      "layer": "Backend",
+      "language": "Python",
+      "purpose": "Outreach automation service",
+      "url": "git@github.com-altir:altirllc/chip1-outreach-agent.git",
+      "path": "chip1-outreach-agent",
+      "source": "local"
+    },
+    {
+      "name": "fn-connect",
+      "layer": "Backend",
+      "language": "Java",
+      "purpose": "Foundation Connect (Chip1 dependency)",
+      "url": "git@github.com-altir:altirllc/fn-connect.git",
+      "path": "fn-connect",
+      "source": "local"
+    },
+    {
+      "name": "fn-connect-db-management",
+      "layer": "Backend (DB)",
+      "language": "HTML",
+      "purpose": "Foundation DB management for Connect",
+      "url": "git@github.com-altir:altirllc/fn-connect-db-management.git",
+      "path": "fn-connect-db-management",
+      "source": "local"
+    },
+    {
+      "name": "fn-notification-liquibase",
+      "layer": "Backend (DB)",
+      "language": "HTML",
+      "purpose": "Foundation Liquibase notifications",
+      "url": "git@github.com-altir:altirllc/fn-notification-liquibase.git",
+      "path": "fn-notification-liquibase",
+      "source": "local"
+    },
+    {
+      "name": "shared-workflows",
+      "layer": "Infra/tooling",
+      "language": "Python",
+      "purpose": "Shared workflows, skills and conventions",
+      "url": "git@github.com-altir:altirllc/shared-workflows.git",
+      "path": "shared-workflows",
+      "source": "local",
+      "base": "main"
+    },
+    {
+      "name": "chip1-mc1-core",
+      "layer": "Backend",
+      "language": "Java",
+      "purpose": "Chip1 Accounts (MC1) core",
+      "url": "git@github.com-altir:altirllc/chip1-mc1-core.git",
+      "path": "chip1-mc1-core",
+      "source": "changelog"
+    },
+    {
+      "name": "chip1-config-server",
+      "layer": "Backend",
+      "language": "Java",
+      "purpose": "Chip1 Config Server",
+      "url": "git@github.com-altir:altirllc/chip1-config-server.git",
+      "path": "chip1-config-server",
+      "source": "changelog"
+    },
+    {
+      "name": "chip1-lambda-authorizer",
+      "layer": "Backend",
+      "language": "Java",
+      "purpose": "Chip1 Lambda Authorizer",
+      "url": "git@github.com-altir:altirllc/chip1-lambda-authorizer.git",
+      "path": "chip1-lambda-authorizer",
+      "source": "changelog"
+    },
+    {
+      "name": "chip1-enrich",
+      "layer": "Backend",
+      "language": "TypeScript",
+      "purpose": "Chip1 Enrichment service",
+      "url": "git@github.com-altir:altirllc/chip1-enrich.git",
+      "path": "chip1-enrich",
+      "source": "changelog"
+    },
+    {
+      "name": "chip1-hub",
+      "layer": "Other",
+      "language": "Shell",
+      "purpose": "Chip1 Hub (GitHub org repo)",
+      "url": "git@github.com-altir:altirllc/chip1-hub.git",
+      "path": "chip1-hub",
+      "source": "org"
+    },
+    {
+      "name": "chip1-lineup",
+      "layer": "Other",
+      "language": "TypeScript",
+      "purpose": "Chip1 Lineup (GitHub org repo)",
+      "url": "git@github.com-altir:altirllc/chip1-lineup.git",
+      "path": "chip1-lineup",
+      "source": "org"
+    },
+    {
+      "name": "chip1-chippy",
+      "layer": "Other",
+      "language": "TypeScript",
+      "purpose": "Chip1 Chippy orchestration agent (GitHub org repo)",
+      "url": "git@github.com-altir:altirllc/chip1-chippy.git",
+      "path": "chip1-chippy",
+      "source": "org"
+    },
+    {
+      "name": "chip1-data-experiments",
+      "layer": "Other",
+      "language": "PHP",
+      "purpose": "Chip1 Data Experiments (GitHub org repo)",
+      "url": "git@github.com-altir:altirllc/chip1-data-experiments.git",
+      "path": "chip1-data-experiments",
+      "source": "org"
+    }
+  ]
+}

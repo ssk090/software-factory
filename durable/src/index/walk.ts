@@ -18,6 +18,7 @@ export const DEFAULT_SKIP_DIRS = new Set([
 	"node_modules", ".git", "dist", "build", "out", "vendor", "target", "coverage",
 	".next", ".nuxt", ".output", ".turbo", ".cache", ".venv", "venv", "__pycache__",
 	".tox", ".mypy_cache", ".pytest_cache", ".gradle", ".terraform",
+	".code-review-graph", ".fallow", ".claude", ".agents",
 ]);
 
 /** Extensions that are binary by nature: never read, never embedded. */
@@ -52,17 +53,32 @@ async function isGitRepo(root: string): Promise<boolean> {
 async function gitIgnored(root: string, paths: readonly string[], log?: (line: string) => void): Promise<Set<string> | null> {
 	if (!(await isGitRepo(root))) return null;
 	const ignored = new Set<string>();
-	for (let i = 0; i < paths.length; i += 500) {
-		const batch = paths.slice(i, i + 500);
+	const check = async (batch: readonly string[]): Promise<Set<string> | null> => {
 		// With -z the input and the output are NUL-separated (a newline-separated input would be
 		// read as one pathname).
 		const result = await run("git", ["-C", root, "check-ignore", "--stdin", "-z"], { cwd: root, input: `${batch.join("\0")}\0` });
-		// Exit 1 means "nothing ignored in this batch"; anything else: git could not answer.
-		if (result.code !== 0 && result.code !== 1) {
+		// Exit 1 means "nothing ignored in this batch"; anything else: git could not answer for some
+		// path in it (a submodule path, for example). Bisect to the one path so the rest still count.
+		if (result.code === 0 || result.code === 1) {
+			const out = new Set<string>();
+			for (const path of result.stdout.split("\0")) if (path !== "") out.add(path.replace(/\\/g, "/"));
+			return out;
+		}
+		if (batch.length <= 1) return new Set();
+		const mid = Math.floor(batch.length / 2);
+		const left = await check(batch.slice(0, mid));
+		const right = await check(batch.slice(mid));
+		if (left === null || right === null) return null;
+		return new Set([...left, ...right]);
+	};
+	for (let i = 0; i < paths.length; i += 500) {
+		const batch = paths.slice(i, i + 500);
+		const out = await check(batch);
+		if (out === null) {
 			log?.("index: git check-ignore failed, treating files as not ignored");
 			return null;
 		}
-		for (const path of result.stdout.split("\0")) if (path !== "") ignored.add(path.replace(/\\/g, "/"));
+		for (const path of out) ignored.add(path);
 	}
 	return ignored;
 }
@@ -79,6 +95,9 @@ export async function walk(root: string, options: WalkOptions = {}): Promise<Wal
 			if (entry.isSymbolicLink()) continue; // never follow: loops and out-of-tree reads
 			if (entry.isDirectory()) {
 				if (DEFAULT_SKIP_DIRS.has(entry.name) || exclude.has(entry.name)) continue;
+				// A nested checkout or submodule has its own index and its own gitignore rules: do not
+				// walk it as if it were this repo's code.
+				if (await stat(join(path, ".git")).then(() => true, () => false)) continue;
 				await visit(path);
 				continue;
 			}

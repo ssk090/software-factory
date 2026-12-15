@@ -153,7 +153,14 @@ Before an agent walks files, it can search the codebase: `ff index search "<what
 - **Containers see it read-only:** `state/index` is mounted at the same path with `INDEX_DIR` (and `INDEX_SCOPE` for the ticket's own store). Agents search it, never write it; builds and refreshes run outside the sandbox.
 - **Offline by default:** the built-in embedder is deterministic feature hashing — no network, no model download. Keyword (BM25) and vector results are fused (reciprocal rank fusion). `INDEX_EMBED=http` points the embedder at any OpenAI-compatible `/embeddings` endpoint (a local Ollama, say). An index built with one embedder is never queried with another: the search says so and falls back to keywords; switching `INDEX_EMBED` re-embeds the store on its next update.
 - **The sandbox's own rules:** git's ignore rules decide, binary files and files over `INDEX_MAX_FILE_BYTES` (10 MiB, the cap Cursor's client uses) are skipped, and the secret paths agents may never read (`.env` and friends) never enter it.
-- **By hand:** `ff index build|update|status|search|map|bench|clean`; `ff index map` prints the generated code map, `ff index bench` measures a search against reading the whole tree. `INDEX_AUTO=0` turns the background refreshes off.
+- **By hand:** `ff index build|update|status|repos|search|map|bench|clean`; `ff index map` prints the generated code map, `ff index bench` measures a search against reading the whole tree. `INDEX_AUTO=0` turns the background refreshes off.
+
+### Repository catalog and cross-repo context
+Set `REPOS_FILE=config/repos.json` (and `REPOS_DIR`, default `~/Documents/work`) so the factory knows every Chip1 repository, UI and backend, with its layer, language, purpose and local checkout. The checked-in catalog lists all 21 repos: the thirteen local checkouts, the four from `shared-workflows/config/changelog-services.json` (`chip1-mc1-core`, `chip1-config-server`, `chip1-lambda-authorizer`, `chip1-enrich`) and the four other org repos (`chip1-hub`, `chip1-lineup`, `chip1-chippy`, `chip1-data-experiments`).
+- **One hybrid index per repo:** `ff index build --all` builds `state/index/<repoId>` for every catalog checkout and writes `state/index/catalog.json`. `ff index search --all "<query>"` searches the UI and every backend repo together (`--repo <name>` for one, `ff index repos` lists them, `ff index map --repo <name>` prints one repo map). It works read-only inside ticket containers because the catalog uses stored repo IDs, not host paths.
+- **Context before the spec:** before the spec writer starts, the factory writes `runs/<ticket>/context.md`: the repository map, hybrid-index hits across the UI and backend repos (code files first), and, with `GRAPH_CONTEXT=1`, one code-review-graph MCP cross-repo search (`CODE_REVIEW_GRAPH_CMD`, default `code-review-graph` on PATH) for callers, tests and cross-repo symbols. If the graph binary or a graph is missing, the ticket carries on with the hybrid index and says so.
+- **The spec decides where the change belongs:** the spec writer follows the leads into the code and writes a **Where the change goes** section in `spec.md`: which repository or repositories change (UI, api-hub, a backend service, a shared library, a DB change) and which were checked and need no change. The planner names every changed repo on its `Repos:` line; only those repos get commits and PRs. A task that needs no code change stops in the spec.
+- **Every catalog repo as a backend:** `config.env` lists all twenty non-UI repos in `BACKEND_REPOS`, so each ticket has a worktree of every repo and can change whichever repo the spec names.
 
 ### Skills
 Every agent file starts with a header such as `skills: implement, tdd, ponytail`. A ticket can add skills with a `Skills: a, b` line in its description.
@@ -226,7 +233,7 @@ Every model request of every agent goes through one throttle (`durable/src/throt
     ff scoreboard              judge scores, criteria met, reviews to PASS, repairs, cost, time
     ff sentry [sync] | fix <issue id> | sprint
     ff gc [days]               remove worktrees of merged or closed PRs, or idle ones
-    ff index <cmd>             the code index agents search: build, update, status, search, map, bench, clean
+    ff index <cmd>             the code index agents search: build, update, status, repos, search, map, bench, clean (--all / --repo NAME across the catalog)
     ff doctor                  check tools, repo, base branch, gh, ClickUp, sprint, Sentry, sandbox, models
     ff health                  exit 0 when the factory serves (container healthcheck)
     ff login [KEY]             save a key in config.env (hidden input) and show the model logins
@@ -255,7 +262,7 @@ Create the tracker statuses named in `config.env`, or map them to existing ones.
 - **Your sprint:** `CLICKUP_SPRINT_FOLDER_ID` (the Sprints folder) or `CLICKUP_SPRINT_LIST_ID`.
 - **Sentry:** `SENTRY_ORG`, `SENTRY_PROJECTS`, `SENTRY_CLICKUP_LIST_ID`, and `ff login SENTRY_AUTH_TOKEN`.
 - **The repo:** `REPO`, `BASE`, `SETUP_CMD` (e.g. `npm ci`) and `VERIFY_CMD` (e.g. `npm test`).
-- **Backend repos:** `BACKEND_REPOS="name=url ..."` and `BACKEND_BASE`. Each ticket gets a worktree of each repo on its own branch. The spec and plan read them, and the plan names the repos it changes on a `Repos:` line. The factory pushes a changed backend repo and opens its draft PR first. `BACKEND_VERIFY_CMD`, when set, runs in the sandbox in that repo before its push. The PR in `REPO` links it under `Depends on:`.
+- **Backend repos:** `BACKEND_REPOS="name=url ..."` and `BACKEND_BASE`. Each ticket gets a worktree of each repo on its own branch. The spec and plan read them, and the plan names the repos it changes on a `Repos:` line. The factory pushes a changed backend repo and opens its draft PR first. `BACKEND_VERIFY_CMD`, when set, runs in the sandbox in that repo before its push. The PR in `REPO` links it under `Depends on:`. Set `REPOS_FILE=config/repos.json` so the UI and every backend repo are indexed and searched together before the spec (`ff index search --all`), and set `GRAPH_CONTEXT=1` for code-review-graph MCP leads.
 - **A browser check of UI changes:** `RUNTIME_CHECK=1`. It uses the Chromium in the sandbox image and adds `agents/runtime.md` before the review.
 - **A second model provider** (e.g. `ff login OPENAI_API_KEY`), so code is reviewed by another model family.
 
@@ -283,12 +290,14 @@ Every setting, with its default, is in `config.example.env`.
 | Path | What |
 |---|---|
 | `config.env` | settings and secrets (gitignored, mode 600) |
+| `config/repos.json` | the repository catalog: every UI and backend repo with layer, language, purpose and checkout path (`REPOS_FILE`) |
 | `state/factory.sqlite` | the Pi Durable session: every ticket, task, conversation and document |
 | `state/factory.pid`, `state/dash.url`, `state/dash.token` | the serving factory: its pid (one owner), its address, this start's token |
 | `state/usage.json` | today's model spend, per provider (the daily budget) |
 | `state/lessons.md` | lessons from repaired failures, read by the agents that change code |
 | `state/index/<repo>/` | the code index: the Merkle manifest, chunks and vectors (a ticket's own store is `<repo>-<scope>`, seeded from it) |
-| `runs/<ticket>/` | the run folder agents share: `ticket.md`, `comments.md`, `spec.md`, `plan.md`, `tests.md`, `review-N.md`, `review-N.comments.json`, `judge.json`, `pre-push.log`, `verify-N.log`, `failure-N.md`, `repair-N.md`, `route.log`, `skills.log`, `guard.log`, `git-hooks/`, `skills/` |
+| `state/index/catalog.json` | the index catalog: repo name, layer, language, purpose and repoId, readable inside containers |
+| `runs/<ticket>/` | the run folder agents share: `ticket.md`, `comments.md`, `context.md`, `spec.md`, `plan.md`, `tests.md`, `review-N.md`, `review-N.comments.json`, `judge.json`, `pre-push.log`, `verify-N.log`, `failure-N.md`, `repair-N.md`, `route.log`, `skills.log`, `guard.log`, `git-hooks/`, `skills/` |
 | `worktrees/<ticket>/` | the ticket's git worktree |
 | `agents/*.md` | the agents' prompts |
 | `durable/lanes.json` | which model each role runs on |
@@ -306,9 +315,11 @@ Every setting, with its default, is in `config.example.env`.
 | `src/env.ts`, `src/git.ts` | where agent commands run (this machine or a container), worktrees, the ticket guard |
 | `src/docs.ts` | the documents: tickets (with their events), step identity, the Sentry inbox |
 | `src/lanes.ts` | model choice per role |
+| `src/repos.ts` | the `REPOS_FILE` repository catalog: validation, local paths, repo map line |
+| `src/context.ts`, `src/graph.ts` | the pre-spec context pack: hybrid-index hits across the catalog and the code-review-graph MCP client (`context.md`) |
 | `src/secrets.ts` | the secret scan before every push, and redaction of what the factory posts |
 | `src/lessons.ts` | lessons the coordinator learns from failures, for the agents that change code |
-| `src/index/` | the code index: the walk (gitignore, binary, size, secret paths), the Merkle manifest, chunking, embedders, search, the store, the sync engine; `ff index` |
+| `src/index/` | the code index: the walk (gitignore, binary, size, secret paths), the Merkle manifest, chunking, embedders, search, the store, the sync engine and the multi-repo catalog; `ff index` |
 | `src/ste.ts` | Simplified Technical English for STE_ROLES: the prompt rules, the write gate, the file check (agent-ste) |
 | `src/throttle.ts` | every model request: rate limits per provider, the daily budget, paused tickets' requests |
 | `src/tracker.ts`, `src/github.ts`, `src/sentry.ts`, `src/http.ts` | ClickUp, GitHub (`gh`), Sentry |
@@ -331,7 +342,7 @@ Every setting, with its default, is in `config.example.env`.
     # with Docker: the whole pipeline in the docker sandbox
     docker build -t software-factory . && cd durable && SF_DOCKER_PIPELINE=1 SANDBOX_TEST_IMAGE=software-factory npm test
 
-No network: a scratch repo with an origin, a fake tracker and git host, and pi-ai's faux model playing every agent from its prompt (`durable/test/support.ts`). They cover the whole pipeline to a reviewed PR; the gate and your note; a restart mid tool call (the same conversation continues and hears its call was interrupted); `kill -9` of the factory mid step (it continues, and the command it left running is ended); frozen tests; the verify gate's second try; steering; stopping; pausing mid-step (the step's next request waits, its paused time is not its own) and the timeline it leaves; the daily budget pausing tickets; the throttle's rate windows, budget ledger and holds; the reviewer's family rule; Sentry paging, merging, ranking and *Fix this*; the sprint; a failing model moving to the next one; running a ticket again after a stop and after a finished run; the dashboard's host, token and password rules and its API; and, with Docker, the sandbox container (variables, no host secrets, killing a process group, reaping) and a ticket container's `ff index search` against the read-only index mount. The code index has its own suite: the Merkle tree, the chunker's line ranges, what the walk skips (ignored, binary, oversized, secret), the delta update, search and its filters, the ticket's seeded scope, and `INDEX_REF` through a snapshot. CI also builds the image and runs a whole pipeline in the docker sandbox (`SF_DOCKER_PIPELINE=1`).
+No network: a scratch repo with an origin, a fake tracker and git host, and pi-ai's faux model playing every agent from its prompt (`durable/test/support.ts`). They cover the whole pipeline to a reviewed PR; the gate and your note; a restart mid tool call (the same conversation continues and hears its call was interrupted); `kill -9` of the factory mid step (it continues, and the command it left running is ended); frozen tests; the verify gate's second try; steering; stopping; pausing mid-step (the step's next request waits, its paused time is not its own) and the timeline it leaves; the daily budget pausing tickets; the throttle's rate windows, budget ledger and holds; the reviewer's family rule; Sentry paging, merging, ranking and *Fix this*; the sprint; a failing model moving to the next one; running a ticket again after a stop and after a finished run; the dashboard's host, token and password rules and its API; and, with Docker, the sandbox container (variables, no host secrets, killing a process group, reaping) and a ticket container's `ff index search` against the read-only index mount. The code index has its own suite: the Merkle tree, the chunker's line ranges, what the walk skips (ignored, binary, oversized, secret), the delta update, search and its filters, the ticket's seeded scope, and `INDEX_REF` through a snapshot. The context suite covers the repo catalog, multi-repo index build/search, the code-review-graph MCP client with a fake server, and `context.md`. CI also builds the image and runs a whole pipeline in the docker sandbox (`SF_DOCKER_PIPELINE=1`).
 
 ## Roadmap
 Built: Jev reads the ticket at fetch and decides where each model chain starts. Not built: agents that choose their skills from Superpowers and mattpocock/skills, routing by the spec and the plan, quota before a step, and the Changes tab's side-by-side view. See [ROADMAP.md](ROADMAP.md).

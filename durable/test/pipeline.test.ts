@@ -1131,4 +1131,34 @@ describe("pipeline", { timeout: 600_000 }, () => {
 			await rm(w.root, { recursive: true, force: true });
 		}
 	});
+
+	it("writes RUN_DIR/context.md and tells the spec to search the UI and backend repos", async () => {
+		const w = await world({}, async (root) => {
+			const file = join(root, "repos.json");
+			await writeFile(
+				file,
+				JSON.stringify({
+					repos: [
+						{ name: "chip1-webui", layer: "UI", language: "TypeScript", purpose: "Chip1 Web application", url: "https://example.test/webui.git", path: join(root, "repo"), source: "local" },
+						{ name: "chip1-account", layer: "Backend", language: "Java", purpose: "Account service", url: "https://example.test/account.git", path: join(root, "account"), source: "local" },
+					],
+				}),
+			);
+			return { REPOS_FILE: file, REPOS_DIR: root, GRAPH_CONTEXT: "0", INDEX_AUTO: "0" };
+		});
+		const factory = await Factory.open(w.deps);
+		try {
+			await factory.start("T-CTX", { gate: false });
+			const t = await settle(factory, "T-CTX");
+			assert.equal(t.state, "in_review", t.blocked ?? "");
+			const context = await readFile(join(t.run!, "context.md"), "utf8");
+			assert.match(context, /\| chip1-webui \| UI \| TypeScript \| Chip1 Web application \| ticket worktree \(primary\) \|/);
+			assert.match(context, /\| chip1-account \| Backend \| Java \| Account service \| indexed, read-only for this ticket \|/);
+			assert.match(context, /ff index search --all/);
+			assert.ok(t.steps.some((s) => s.name === "spec-1-1" && s.promptHash !== undefined), "the spec step ran after the context was written");
+		} finally {
+			await factory.close();
+			await rm(w.root, { recursive: true, force: true });
+		}
+	});
 });

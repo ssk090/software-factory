@@ -5,7 +5,7 @@ import { mkdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { repoLocked, run, type Run } from "./git.ts";
 
-export type BackendRepo = { readonly name: string; readonly url: string; readonly slug: string };
+export type BackendRepo = { readonly name: string; readonly url: string; readonly slug: string; readonly base?: string };
 /** A draft PR the factory opened in a backend repo. */
 export type BackendPr = { repo: string; pr: string };
 

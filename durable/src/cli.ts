@@ -13,6 +13,7 @@ import { git, run, useOriginUrl } from "./git.ts";
 import { GitHubCli } from "./github.ts";
 import { Factory, type HostDeps, type Scoreboard } from "./host.ts";
 import { requestJson } from "./http.ts";
+import { writeIndexCatalog } from "./index/catalog.ts";
 import { indexCommand } from "./index/cli.ts";
 import { loadIndexOptions } from "./index/options.ts";
 import { scheduleIndexUpdate } from "./index/sync.ts";
@@ -43,7 +44,7 @@ const USAGE = `usage: ff <command>
   sentry [sync]              production issues, by Fix first (sync: ask Sentry now)
   fix <sentry issue id>      make a ticket from a Sentry issue and plan its spec
   sprint                     your tasks in the current ClickUp sprint
-  index <command>            the codebase index: build, update, status, search, map, bench, clean
+  index <command>            the codebase index: build, update, status, repos, search, map, bench, clean (--all / --repo NAME for the catalog)
   gc [days]                  remove worktrees of merged or closed PRs, or idle ones
   doctor                     check everything a run needs
   health                     exit 0 when the factory serves (container healthcheck)
@@ -109,7 +110,12 @@ const line = (t: Ticket) => {
 async function serve(config: Config) {
 	const factory = await Factory.open(await deps(config));
 	// The repo index warms up in the background (every ticket's own index seeds from it).
-	if (config.indexAuto) scheduleIndexUpdate(loadIndexOptions(process.env, config.indexDir), config.repo, (line) => console.log(line));
+	// With REPOS_FILE, every catalog repo is indexed so ff index search --all covers the UI and backends.
+	const indexOptions = loadIndexOptions(process.env, config.indexDir);
+	if (config.repos.length > 0) {
+		void writeIndexCatalog(indexOptions, config.repos, (line) => console.log(line)).catch((error) => console.log(`index catalog: ${error instanceof Error ? error.message : error}`));
+		if (config.indexAuto) for (const repo of config.repos) scheduleIndexUpdate(indexOptions, repo.path, (line) => console.log(line));
+	} else if (config.indexAuto) scheduleIndexUpdate(indexOptions, config.repo, (line) => console.log(line));
 	const { server: http, url } = await startServer(factory, {
 		dashboardFile: join(config.here, "durable", "dashboard", "index.html"),
 		tokenFile: join(config.stateDir, "dash.token"),
@@ -299,6 +305,12 @@ async function doctor(config: Config) {
 	const limits = `model limits per provider: ${rpm || "no"} requests/min, ${tpm || "no"} tokens/min; daily budget ${dailyBudgetUsd > 0 ? usd(dailyBudgetUsd) : "none"}`;
 	dailyBudgetUsd > 0 ? ok(limits) : warn(`${limits} (set DAILY_BUDGET_USD to cap spend)`);
 	if (config.dash.host !== "127.0.0.1" && config.dash.host !== "localhost" && !config.dash.password) no(`DASH_HOST=${config.dash.host} needs DASH_PASSWORD`);
+	if (config.reposFile !== "") ok(`${config.repos.length} repo(s) in REPOS_FILE ${config.reposFile}${config.repos.every((r) => r.path !== "") ? "" : " (some have no path)"}`);
+	else warn("no REPOS_FILE: agents only see REPO and BACKEND_REPOS (set REPOS_FILE=config/repos.json for the full UI and backend catalog)");
+	if (config.graphContext) {
+		const graph = await run(config.graphCommand, ["-v"]);
+		graph.code === 0 ? ok(`code-review-graph ${config.graphCommand}`) : warn(`GRAPH_CONTEXT=1 but ${config.graphCommand} did not answer (the hybrid index still works)`);
+	} else warn("GRAPH_CONTEXT=0: the spec gets hybrid-index context only, no code-review-graph MCP leads");
 	const file = process.env.FACTORY_CONFIG || join(config.here, "config.env");
 	const mode = await stat(file).then((s) => s.mode & 0o077, () => 0);
 	if (mode !== 0) warn(`${file} holds secrets but others can read it (chmod 600)`);
