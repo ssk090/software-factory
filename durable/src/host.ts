@@ -23,6 +23,7 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { backendCache, backendsDir, backendTree, removeBackendTree } from "./backends.ts";
 import type { Config } from "./config.ts";
 import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, TicketDoc, TicketIndex } from "./docs.ts";
+import { egressEnv, removeEgress } from "./egress.ts";
 import { containerName, dockerEnv, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
 import { cellEnv, git, gitIdentity, removeWorktree, useOriginUrl } from "./git.ts";
 import type { GitHost } from "./github.ts";
@@ -166,7 +167,7 @@ export class Factory {
 					const ticket = await read.snapshot(TicketDoc, step.ticketId, envContext);
 					const cid = ticket?.cid ?? step.ticketId;
 					const cell = cellEnv({ cid, slot: step.slot, hooksDir: join(step.run, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity });
-					return envFor({ worktree: step.worktree, run: step.run, cell, container: containerName(config, cid) });
+					return envFor({ worktree: step.worktree, run: step.run, cell, container: containerName(config, cid), env: egressEnv(config.egress, config.dataDir) });
 				},
 				onReport: (error) => log(`pi-durable: ${error instanceof Error ? error.message : String(error)}`),
 			},
@@ -433,6 +434,7 @@ export class Factory {
 		if (worktree !== null) await this.removeTicketTrees(worktree);
 		const name = ticket ? containerName(config, ticket.cid) : null;
 		if (name !== null) await removeContainer(name);
+		if (ticket !== undefined) await removeEgress(config, ticket.cid);
 		await this.root.commit(async (tx) => {
 			const index = await tx.doc(TicketIndex);
 			index.ids = index.ids.filter((x) => x !== ticketId);
@@ -734,6 +736,7 @@ export class Factory {
 			if (pr === "MERGED" && (await git(this.deps.config.repo, "branch", "-q", "-D", ticket.branch)).code === 0) why += ", local branch deleted";
 			const name = containerName(this.deps.config, ticket.cid);
 			if (name !== null) await removeContainer(name);
+			await removeEgress(this.deps.config, ticket.cid);
 			done.push(`removed worktree ${ticket.cid} (${why})`);
 		}
 		await git(this.deps.config.repo, "worktree", "prune");
