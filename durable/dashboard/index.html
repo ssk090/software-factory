@@ -2743,6 +2743,23 @@
                 </thead>
                 <tbody id="sprint-rows"></tbody>
               </table>
+              <div class="bar" style="margin-top: 16px">
+                <h2>GitHub issues</h2>
+                <span class="grow"></span>
+                <span id="github-note" class="muted"></span>
+              </div>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Issue</th>
+                    <th>Assignee</th>
+                    <th>Labels</th>
+                    <th>Factory</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="github-rows"></tbody>
+              </table>
             </section>
             <section class="card" id="tab-runs" hidden>
               <div class="bar">
@@ -2755,6 +2772,39 @@
                   style="width: 260px"
                 /><button class="act primary" id="run-start">Plan spec</button
                 ><span class="auto-switch"></span>
+              </div>
+              <div class="approve" id="prompt-box">
+                <h3>Prompt a new ticket</h3>
+                <div class="bar">
+                  <input
+                    type="text"
+                    id="prompt-title"
+                    placeholder="Title (optional)"
+                    aria-label="Prompt ticket title"
+                    style="width: 260px"
+                  />
+                  <input
+                    type="file"
+                    id="prompt-files"
+                    multiple
+                    aria-label="Attach images or files"
+                  />
+                  <label
+                    ><input type="checkbox" id="prompt-clickup" /> Also
+                    create in ClickUp</label
+                  >
+                  <span class="grow"></span>
+                  <button class="act primary" id="prompt-send">
+                    Prompt
+                  </button>
+                </div>
+                <textarea
+                  id="prompt-text"
+                  rows="3"
+                  placeholder="Describe the change, the bug or the question. Attachments and images are saved in the ticket's run folder."
+                  aria-label="Prompt text"
+                ></textarea>
+                <div id="prompt-image-note" class="muted"></div>
               </div>
               <table>
                 <thead>
@@ -3757,6 +3807,7 @@
 
       // ---- Sprint ----
       let sprint = null;
+      let github = null;
       async function loadSprint(refresh) {
         try {
           sprint = await api(`/api/sprint${refresh ? "?refresh=1" : ""}`);
@@ -3764,6 +3815,102 @@
           sprint = { error: e.message };
         }
         drawSprint();
+        void loadGithubIssues();
+      }
+      async function loadGithubIssues() {
+        try {
+          github = await api("/api/github/issues?mine=1");
+        } catch (e) {
+          github = { configured: false, repo: "", issues: [], error: e.message };
+        }
+        drawGithubIssues();
+      }
+      function drawGithubIssues() {
+        if (!github) return;
+        if (!github.configured) {
+          $("github-note").textContent =
+            "Set GITHUB_ISSUES_REPO (or GH_REPO / a GitHub origin) to list open issues assigned to you.";
+          $("github-note").className = "muted";
+          $("github-rows").replaceChildren(empty(5, "No GitHub issues source."));
+          return;
+        }
+        $("github-note").textContent =
+          `${github.issues.length} open issue(s) in ${github.repo} assigned to you.` +
+          (github.error ? ` (${github.error})` : "");
+        $("github-note").className = "muted";
+        $("github-rows").replaceChildren(
+          ...github.issues.map((issue) => {
+            const f = issue.factory;
+            const live =
+              f &&
+              (f.state === "running" ||
+                f.state === "queued" ||
+                f.state === "waiting_approval");
+            return el(
+              "tr",
+              { class: "click", onclick: () => f && openTicket(f.id) },
+              el(
+                "td",
+                {},
+                el("strong", {}, issue.id),
+                " ",
+                el("span", {}, issue.title),
+              ),
+              el("td", { class: "muted" }, issue.assignee || "-"),
+              el(
+                "td",
+                {},
+                ...(issue.labels || []).map((label) =>
+                  el("span", { class: "chip sm" }, label),
+                ),
+              ),
+              el(
+                "td",
+                {},
+                f ? chip(f) : el("span", { class: "muted" }, "not started"),
+              ),
+              el(
+                "td",
+                {},
+                live
+                  ? el(
+                      "button",
+                      {
+                        class: "act sm",
+                        type: "button",
+                        onclick: (event) => {
+                          event.stopPropagation();
+                          openTicket(f.id);
+                        },
+                      },
+                      "Open",
+                    )
+                  : el(
+                      "button",
+                      {
+                        class: "act primary sm",
+                        type: "button",
+                        onclick: (event) => {
+                          event.stopPropagation();
+                          act(event.currentTarget, async () => {
+                            await api(
+                              `/api/tickets/${encodeURIComponent(issue.id)}/start`,
+                              { gate: true, autoApprove, pickModels },
+                            );
+                            openTicket(issue.id);
+                          });
+                        },
+                      },
+                      "Plan spec",
+                    ),
+              ),
+            );
+          }),
+        );
+        if (!github.issues.length)
+          $("github-rows").replaceChildren(
+            empty(5, "No open GitHub issues assigned to you."),
+          );
       }
       function drawSprint() {
         if (!sprint) return;
@@ -3982,6 +4129,65 @@
             autoApprove,
             pickModels,
           });
+          openTicket(r.ticketId);
+        }),
+      );
+      const readPromptFile = (file) =>
+        new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const data = String(reader.result || "");
+            resolve({
+              name: file.name,
+              mime: file.type || "application/octet-stream",
+              contentBase64: data.slice(data.indexOf(",") + 1),
+            });
+          };
+          reader.onerror = () => reject(new Error(`cannot read ${file.name}`));
+          reader.readAsDataURL(file);
+        });
+      async function updatePromptImageNote() {
+        const files = $("prompt-files").files;
+        if (!files || files.length === 0) {
+          $("prompt-image-note").textContent = "";
+          return;
+        }
+        try {
+          const d = await getLanes(false);
+          const accepts = (role) => {
+            const id = laneOf(d, role)[0] || "";
+            return Boolean(d.catalog.find((m) => m.id === id)?.images);
+          };
+          $("prompt-image-note").textContent =
+            `Spec writer model ${accepts("spec") ? "accepts" : "does not accept"} images; ` +
+            `coder model ${accepts("code") ? "accepts" : "does not accept"} images. ` +
+            "Attachments are always saved in RUN_DIR/attachments/.";
+        } catch {
+          $("prompt-image-note").textContent = "";
+        }
+      }
+      $("prompt-files").addEventListener(
+        "change",
+        () => void updatePromptImageNote(),
+      );
+      $("prompt-send").addEventListener("click", (e) =>
+        act(e.currentTarget, async () => {
+          const text = $("prompt-text").value.trim();
+          if (!text) throw new Error("describe the change");
+          const files = Array.from($("prompt-files").files || []);
+          const attachments = await Promise.all(files.map(readPromptFile));
+          const r = await api("/api/prompt", {
+            text,
+            title: $("prompt-title").value.trim() || undefined,
+            attachments,
+            createClickUp: $("prompt-clickup").checked,
+          });
+          $("prompt-text").value = "";
+          $("prompt-title").value = "";
+          $("prompt-files").value = "";
+          $("prompt-clickup").checked = false;
+          $("prompt-image-note").textContent = "";
+          flash(`Prompt ticket ${r.ticketId} started`);
           openTicket(r.ticketId);
         }),
       );

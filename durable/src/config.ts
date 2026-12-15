@@ -1,5 +1,6 @@
 // The factory's settings, read from the environment. bin/ff sources config.env (the one file for
 // settings and secrets, as before) before it starts node, so shell syntax in it keeps working.
+import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type BackendRepo, parseBackends } from "./backends.ts";
@@ -105,6 +106,17 @@ export type Config = {
 		/** Where tickets made from Sentry issues go. */
 		readonly sentryListId: string;
 	};
+	readonly githubIssues: {
+		/** owner/name: GITHUB_ISSUES_REPO, else GH_REPO, else the origin remote when it is on GitHub. */
+		readonly repo: string;
+		readonly label: string;
+		readonly assignee: string;
+		readonly pollSeconds: number;
+		readonly writeComments: boolean;
+		/** Label added when a run reaches review (empty: no status label). */
+		readonly statusLabel: string;
+		readonly closeOnMerge: boolean;
+	};
 	readonly sentry: {
 		readonly token: string;
 		readonly org: string;
@@ -145,8 +157,21 @@ const flag = (value: string | undefined, fallback: boolean): boolean =>
 const list = (value: string | undefined, separator: string | RegExp): string[] =>
 	(value ?? "").split(separator).map((part) => part.trim()).filter((part) => part !== "");
 
+const githubRepoFromUrl = (url: string): string => {
+	const match = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(url.trim());
+	return match?.[1] ?? "";
+};
+const originGithubRepo = (repo: string): string => {
+	try {
+		return githubRepoFromUrl(execFileSync("git", ["-C", repo, "remote", "get-url", "origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
+	} catch {
+		return "";
+	}
+};
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(import.meta.dirname, "..", "..")): Config {
 	const dataDir = resolve(env.DATA_DIR || here);
+	const repo = resolve(env.REPO || process.cwd());
 	const home = homedir();
 	const sandbox = (env.SANDBOX || "docker").trim();
 	if (sandbox !== "docker" && sandbox !== "none") throw new Error(`SANDBOX must be docker or none, got ${sandbox}`);
@@ -160,6 +185,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		throw new Error(`CONTEXT7_URL=${context7Url} is not a URL`);
 	}
 	const repos = reposFile === "" ? [] : loadRepoCatalog(resolve(here, reposFile), reposDir);
+	const githubRepo = (env.GITHUB_ISSUES_REPO || env.GH_REPO || "").trim() || originGithubRepo(repo);
+	if (githubRepo !== "" && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(githubRepo)) throw new Error(`GITHUB_ISSUES_REPO=${githubRepo} must be owner/name`);
 	const clickup = {
 		token: env.CLICKUP_TOKEN ?? "",
 		teamId: env.CLICKUP_TEAM_ID ?? "",
@@ -177,7 +204,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		stateDir: join(dataDir, "state"),
 		runsDir: join(dataDir, "runs"),
 		treesDir: join(dataDir, "worktrees"),
-		repo: resolve(env.REPO || process.cwd()),
+		repo,
 		originUrl: (env.ORIGIN_URL ?? "").trim(),
 		base: env.BASE || "develop",
 		setupCmd: env.SETUP_CMD ?? "",
@@ -242,6 +269,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		mcp: loadMcpConfig(env),
 		gcDays: num(env.GC_DAYS, 14, "GC_DAYS"),
 		clickup,
+		githubIssues: {
+			repo: githubRepo,
+			label: (env.GITHUB_ISSUES_LABEL ?? "").trim(),
+			assignee: (env.GITHUB_ISSUES_ASSIGNEE ?? "").trim(),
+			pollSeconds: Math.max(60, num(env.GITHUB_ISSUES_POLL_INTERVAL, 900, "GITHUB_ISSUES_POLL_INTERVAL")),
+			writeComments: flag(env.GITHUB_ISSUES_COMMENTS, false),
+			statusLabel: (env.GITHUB_ISSUES_STATUS_LABEL ?? "").trim(),
+			closeOnMerge: flag(env.GITHUB_ISSUES_CLOSE_ON_MERGE, false),
+		},
 		sentry: {
 			token: env.SENTRY_AUTH_TOKEN ?? "",
 			org: env.SENTRY_ORG ?? "",

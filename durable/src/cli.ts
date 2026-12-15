@@ -48,6 +48,7 @@ const USAGE = `usage: ff <command>
   sentry [sync]              production issues, by Fix first (sync: ask Sentry now)
   fix <sentry issue id>      make a ticket from a Sentry issue and plan its spec
   sprint                     your tasks in the current ClickUp sprint
+  issues [--all]             open GitHub issues assigned to you (--all: every matching open issue)
   index <command>            the codebase index: build, update, status, repos, search, map, bench, clean (--all / --repo NAME for the catalog)
   docs <command>             knowledge base: list, search <query>, add <file>, update <id> <file>, remove <id>, sync [dir]
   gc [days]                  remove worktrees of merged or closed PRs, or idle ones
@@ -318,11 +319,15 @@ async function doctor(config: Config) {
 		const graph = await run(config.graphCommand, ["-v"]);
 		graph.code === 0 ? ok(`code-review-graph ${config.graphCommand}`) : warn(`GRAPH_CONTEXT=1 but ${config.graphCommand} did not answer (the hybrid index still works)`);
 	} else warn("GRAPH_CONTEXT=0: the spec gets hybrid-index context only, no code-review-graph MCP leads");
+	const gh = config.githubIssues;
+	if (gh.repo !== "") ok(`GitHub issues: ${gh.repo}${gh.label ? ` label=${gh.label}` : ""}${gh.assignee ? ` assignee=${gh.assignee}` : ""} (comments ${gh.writeComments ? "on" : "off"}, close on merge ${gh.closeOnMerge ? "on" : "off"})`);
+	else warn("GitHub issues off (set GITHUB_ISSUES_REPO or a GitHub origin for the issues source)");
 	const kb = knowledgeDoctor(config, (await listDocuments(config.indexDir)).length);
 	kb.ok ? ok(kb.text) : warn(kb.text);
 	for (const line of mcpDoctor(config)) line.ok ? ok(line.text) : warn(line.text);
 	const docs = context7Doctor(config);
 	docs.ok ? ok(docs.text) : warn(docs.text);
+
 	const file = process.env.FACTORY_CONFIG || join(config.here, "config.env");
 	const mode = await stat(file).then((s) => s.mode & 0o077, () => 0);
 	if (mode !== 0) warn(`${file} holds secrets but others can read it (chmod 600)`);
@@ -430,6 +435,13 @@ async function main() {
 			const id = ticketArg(args);
 			const r = await call<{ ticketId: string }>(config, `/api/sentry/${encodeURIComponent(id)}/fix`, {});
 			return console.log(`ticket ${r.ticketId} created, its spec is being planned`);
+		}
+		case "issues": {
+			const mine = !args.includes("--all");
+			const data = await call<{ configured: boolean; repo: string; issues: { id: string; title: string; assignee: string | null; labels: string[]; url: string; factory: Ticket | null }[] }>(config, `/api/github/issues?mine=${mine ? "1" : "0"}`);
+			if (!data.configured) fail("GitHub issues are not configured: set GITHUB_ISSUES_REPO (or GH_REPO / a GitHub origin)");
+			for (const issue of data.issues) console.log(`  ${issue.id.padEnd(8)} ${(issue.factory?.state ?? "-").padEnd(12)} ${issue.assignee ?? "-"}  ${issue.title}  ${issue.url}`);
+			return;
 		}
 		case "sprint": {
 			const s = await call<{ sprint?: { name: string }; tasks?: { cid: string; title: string; status: string; factory: Ticket | null }[]; error?: string }>(config, "/api/sprint?refresh=1");
