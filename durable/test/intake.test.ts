@@ -185,7 +185,7 @@ describe("factory intake", { timeout: 60_000 }, () => {
 			assert.equal(inbox.issues["2"]!.triage, "dismissed");
 			await assert.rejects(factory.triage("1", "dismissed"), /already has a ticket/);
 			const ticket = (await factory.ticket(ticketId))!;
-			assert.equal(ticket.source?.shortId, "WEB-1");
+			assert.equal(ticket.source?.kind === "sentry" ? ticket.source.shortId : undefined, "WEB-1");
 			for (let i = 0; i < 400 && (await factory.ticket(ticketId))?.state !== "waiting_approval"; i++) await new Promise((r) => setTimeout(r, 50));
 			assert.equal((await factory.ticket(ticketId))?.state, "waiting_approval", "Fix this plans the spec and waits for you");
 			const now = await factory.syncSentry();

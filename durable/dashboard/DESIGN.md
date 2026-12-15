@@ -100,6 +100,9 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.tl`, `.tl-item`, `.tl-dot` | (ours: a vertical Stepper) | one item per phase of the latest run. Dot: success = done, info and pulsing = running, warning = paused or waiting for you, destructive = blocked, dashed and faded = still ahead |
 | `.tl-step` | Item, as a button | an agent step under its phase: status Badge, name, model (truncated), own time, tokens, cost; opens the live view; `.watching` marks the one shown |
 | `.tl-note` | muted text | what happened in the phase: verify (including the fresh verifier time and `verify-fresh-<round>.log`), review, PR, pauses; warning and destructive colours for those levels |
+
+| `.tl-note` | muted text | what happened in the phase: verify, review, PR, pauses, and the one-line summary of each validated stage handoff (`kind: "handoff"`); warning and destructive colours for those levels |
+
 | `table.logs` | Table | Time, Level (small Badge), Event with its kind and step or phase under it; Select for level and kind, Input to search; newest first |
 | `.strip`, `.strip-legend`, `.strip-key`, `.strip-axis` | (ours: a strip chart) | one graph per signal: the last five minutes on the long x axis and a short y axis, an area in the series colour, a dashed grid, the current value in the legend, a gap for a null value. The series colours are the status tokens (`--info`, `--warning`, `--success`, `--teal`, `--violet`); the text is `--muted-foreground` |
 | `.perf-stats`, `.perf-card` | SectionCards and Card | the Performance view's stat row and its stacked cards (16px apart) |
@@ -107,6 +110,13 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.banner` | Alert (warning) | the budget is spent; above everything on the page |
 | `.notice` | Alert (warning), inline | the ticket is paused, why, and what happens next |
 | `.chip.sm` | Badge, small | inside dense rows (steps, log levels) |
+| `#lifecycle-body` | Table + Card | read-only lifecycle phases (kind, roles, gate, autonomy) and scheduled triggers with Run now, under Settings |
+| waiting_triage card | Card + Alert | the triage report summary with **Accept and plan** (primary) and **Close** actions; ticket badge `triage ready: accept` |
+| `#prompt-box` | Card + Input + Textarea + File input + Checkbox + Button | the prompt ticket composer under Factory runs: optional title, multiple image/file attachments, "Also create in ClickUp", text, and a note saying whether the spec and lane code models accept images |
+| `#github-rows` | Table | open GitHub issues assigned to you under My sprint, with labels, factory state and Plan spec / Open |
+| `#tab-settings` knowledge form | Card + Input + Textarea + Button | the Knowledge base block under the model lanes: id, title, Markdown/text file or pasted content, Import (add or update) and Remove per document; calls `GET/POST /api/knowledge` |
+
+
 
 ### Status vocabulary
 | Ticket state | Badge | Text |
