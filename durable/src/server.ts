@@ -13,8 +13,11 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AgentEvent, AssistantEntry, type ConversationId, watchEvents } from "@earendil-works/pi-durable";
 import type { Ticket } from "./docs.ts";
 import type { Factory } from "./host.ts";
+import { budgetState } from "./budget.ts";
 import { branchChanges, stepDiff } from "./diff.ts";
 import { git } from "./git.ts";
+import { addDocument, listDocuments, removeDocument, searchKnowledge, syncKnowledgeDir } from "./knowledge.ts";
+import { mcpDoctor } from "./mcp.ts";
 import { Metrics } from "./metrics.ts";
 import { PHASES } from "./pipeline.ts";
 import { score } from "./sentry.ts";
@@ -22,7 +25,7 @@ import { type ConnectionKind, removeAgent, saveAgent, saveSetup, setAgentEnabled
 
 const context = BACKGROUND_CONTEXT;
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"]);
-const MAX_BODY = 64 * 1024;
+const MAX_BODY = 8 * 1024 * 1024;
 /** How often the state stream looks for a change. */
 const STREAM_MS = 400;
 
@@ -194,6 +197,11 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 		const [, area, key, action] = parts;
 
 		if (method === "GET" && area === "overview") return json(res, 200, await overview());
+		if (method === "GET" && area === "lifecycle") return json(res, 200, await factory.lifecycleView());
+		if (method === "POST" && area === "triggers" && key !== undefined && action === "run") {
+			await body(req);
+			return json(res, 200, await factory.runTrigger(id(key), "dashboard").catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
+		}
 		// Onboarding: the setup and its checks. Secrets leave as a mask only.
 		if (area === "setup" && method === "GET") return json(res, 200, await setupView(factory.deps.config));
 		if (area === "setup" && key === "test" && method === "POST") {
@@ -225,6 +233,101 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			else if (typeof input.enabled === "boolean") await setAgentEnabled(factory.deps.config, role, input.enabled).catch(bad);
 			else await saveAgent(factory.deps.config, { role, prompt: input.prompt, skills: input.skills, cloneFrom: input.cloneFrom }).catch(bad);
 			return json(res, 200, { agents: (await setupView(factory.deps.config)).agents });
+		}
+		if (method === "GET" && area === "decisions") {
+			const numParam = (name: string) => {
+				const raw = url.searchParams.get(name);
+				if (raw === null || raw === "") return undefined;
+				const n = Number(raw);
+				return Number.isFinite(n) ? n : undefined;
+			};
+			const filter = {
+				ticket: url.searchParams.get("ticket") ?? undefined,
+				actor: url.searchParams.get("actor") ?? undefined,
+				kind: url.searchParams.get("kind") ?? undefined,
+				model: url.searchParams.get("model") ?? undefined,
+				q: url.searchParams.get("q") ?? undefined,
+				from: numParam("from"), to: numParam("to"), limit: numParam("limit"), offset: numParam("offset"),
+			};
+			if (url.searchParams.get("format") === "jsonl") {
+				res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store" });
+				res.end(await factory.decisionsJsonl(filter));
+				return;
+			}
+			return json(res, 200, await factory.decisions(filter));
+		}
+		if (method === "POST" && area === "retro") {
+			await body(req);
+			return json(res, 200, await factory.runRetro().catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
+}
+		if (method === "GET" && area === "claims") return json(res, 200, { claims: await factory.claims() });
+		if (method === "POST" && area === "base" && key === "revalidate") {
+			await body(req);
+			return json(res, 200, await factory.revalidateBase());
+}
+		if (method === "GET" && area === "github" && key === "issues") {
+			const { config } = factory.deps;
+			const mine = url.searchParams.get("mine") !== "0";
+			return json(res, 200, { configured: config.githubIssues.repo !== "", repo: config.githubIssues.repo, issues: await factory.githubIssues(mine).catch(() => []) });
+		}
+		if (method === "POST" && area === "prompt") {
+			const input = await body(req);
+			const text = str(input.text, "text", 20_000);
+			const raw = Array.isArray(input.attachments) ? input.attachments : [];
+			if (raw.length > 20) throw new HttpFail(400, "too many attachments (20 max)");
+			const attachments = raw.map((entry) => {
+				const row = entry as Record<string, unknown>;
+				if (typeof row.name !== "string" || row.name.trim() === "") throw new HttpFail(400, "each attachment needs a name");
+				if (typeof row.contentBase64 !== "string" && typeof row.content !== "string") throw new HttpFail(400, "each attachment needs content");
+				return { name: row.name, mime: typeof row.mime === "string" ? row.mime : "", contentBase64: typeof row.contentBase64 === "string" ? row.contentBase64 : undefined, content: typeof row.content === "string" ? row.content : undefined };
+			});
+			return json(res, 200, await factory.startPrompt({ text, title: typeof input.title === "string" ? input.title : "", attachments, createClickUp: input.createClickUp === true, requester: typeof input.requester === "string" ? input.requester : "" }, { gate: input.gate !== false, autoApprove: input.autoApprove === true }).catch((e: unknown) => {
+				throw new HttpFail(400, e instanceof Error ? e.message : String(e));
+			}));
+		}
+		if (method === "GET" && area === "knowledge") {
+			const { config } = factory.deps;
+			const q = url.searchParams.get("q") ?? "";
+			const k = Number(url.searchParams.get("k") ?? "5");
+			return json(res, 200, {
+				documents: await listDocuments(config.indexDir),
+				knowledgeDir: config.knowledgeDir,
+				mcp: mcpDoctor(config),
+				...(q.trim() === "" ? {} : { search: await searchKnowledge(config.indexDir, q, { k: Number.isFinite(k) && k > 0 ? k : 5 }) }),
+			});
+		}
+		if (method === "POST" && area === "knowledge") {
+			const { config } = factory.deps;
+			const input = await body(req);
+			const action = typeof input.action === "string" ? input.action : "add";
+			const bad = (e: unknown): never => {
+				throw new HttpFail(400, e instanceof Error ? e.message : String(e));
+			};
+			if (action === "remove") {
+				const docId = str(input.id, "id", 120);
+				const removed = await removeDocument(config, docId).catch(bad);
+				return json(res, 200, { removed, documents: await listDocuments(config.indexDir) });
+			}
+			if (action === "sync") {
+				const dir = typeof input.dir === "string" && input.dir.trim() !== "" ? input.dir : config.knowledgeDir;
+				const result = await syncKnowledgeDir(config, dir, (line) => factory.deps.log?.(line)).catch(bad);
+				return json(res, 200, { ...result, documents: await listDocuments(config.indexDir) });
+			}
+			if (action === "add" || action === "update") {
+				const content = str(input.content, "content", 500_000);
+				const doc = await addDocument(config, {
+					id: typeof input.id === "string" ? input.id : undefined,
+					title: typeof input.title === "string" ? input.title : undefined,
+					content,
+					source: typeof input.source === "string" ? input.source : "dashboard",
+					mustExist: action === "update",
+				}, (line) => factory.deps.log?.(line)).catch(bad);
+				return json(res, 200, { document: doc, documents: await listDocuments(config.indexDir) });
+			}
+			throw new HttpFail(400, "unknown knowledge action");
+
+
+
 		}
 		if (method === "GET" && area === "performance") return json(res, 200, await performance());
 		if (method === "GET" && area === "scoreboard") return json(res, 200, await factory.scoreboard());
@@ -287,6 +390,18 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 					return json(res, 200, await factory.setTicketModels(ticketId, change).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
 				}
 				if (action === "approve") return json(res, 200, await factory.approve(ticketId, typeof input.note === "string" ? input.note.slice(0, 20_000) : ""));
+				if (action === "budget") {
+					const value = Number(input.usd);
+					if (!Number.isFinite(value) || value < 0) throw new HttpFail(400, "usd must be a number >= 0");
+					return json(res, 200, await factory.setBudget(ticketId, value).catch((e: unknown) => { throw new HttpFail(409, e instanceof Error ? e.message : String(e)); }));
+				}
+				if (action === "claims") {
+					const mode = str(input.mode, "mode", 10);
+					if (mode !== "wait" && mode !== "warn") throw new HttpFail(400, "mode must be wait or warn");
+					return json(res, 200, await factory.setClaimsMode(ticketId, mode).catch((e: unknown) => { throw new HttpFail(409, e instanceof Error ? e.message : String(e)); }));
+				}
+				if (action === "accept-triage") return json(res, 200, await factory.acceptTriage(ticketId, typeof input.by === "string" ? input.by : "you").catch((e: unknown) => { throw new HttpFail(409, e instanceof Error ? e.message : String(e)); }));
+
 				if (action === "stop") return json(res, 200, (await factory.stop(ticketId), { ok: true }));
 				// Not running, not paused, or the budget is spent: the request conflicts with the ticket's state.
 				const conflict = (error: unknown): never => {
@@ -305,8 +420,14 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			}
 		}
 		if (area === "sentry" && method === "POST") {
-			await body(req);
+			const input = await body(req);
 			if (key === "sync" && action === undefined) return json(res, 200, await factory.syncSentry());
+			if (key !== undefined && action === "incident") {
+				const by = typeof input.by === "string" ? input.by : "you";
+				if (input.action === "confirm") return json(res, 200, await factory.confirmIncident(id(key), by).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
+				if (input.action === "dismiss") return json(res, 200, await factory.dismissIncident(id(key), by).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
+				throw new HttpFail(400, "action must be confirm or dismiss");
+			}
 			if (key !== undefined && action === "fix") return json(res, 200, await factory.fixIssue(id(key)));
 			if (key !== undefined && action === "dismiss") return json(res, 200, (await factory.triage(id(key), "dismissed"), { ok: true }));
 			if (key !== undefined && action === "restore") return json(res, 200, (await factory.triage(id(key), "new"), { ok: true }));
@@ -337,7 +458,7 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			sprintConfigured: config.clickup.sprintListId !== "" || config.clickup.sprintFolderId !== "",
 			specGate: config.specGate,
 			usage: factory.usage(),
-			phases: PHASES,
+			phases: config.lifecycle.phases.map((p) => ({ phase: p.key, label: p.label })),
 		};
 	};
 	/** The Performance page: this process and the machine, the agents, and their model use. */
@@ -381,12 +502,13 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 	const ticketDetail = async (ticketId: string) => {
 		const ticket = await factory.ticket(ticketId);
 		if (ticket === undefined) return null;
+		const incident = Object.values((await factory.inbox()).issues).find((i) => i.incident?.ticketId === ticket.id)?.incident ?? null;
 		const files: Record<string, string | null> = {};
 		const logs = ["route.log", "guard.log", "skills.log", "setup.log", "test-red.log", ...ticket.verify.map((v) => v.log), "pre-push.log"];
-		for (const name of ["spec.md", "plan.md", "tests.md", "blocked.md", "verify-failed.md", "judge.txt", ...new Set([...ticket.reviews.map((r) => r.file), ...(ticket.steps ?? []).filter((s) => s.role === "review").map((s) => `review-${s.round}.md`)]), ...logs]) files[name] = await runFile(ticket, name);
+		for (const name of ["triage.md", "spec.md", "plan.md", "tests.md", "blocked.md", "verify-failed.md", "judge.txt", ...new Set([...ticket.reviews.map((r) => r.file), ...(ticket.steps ?? []).filter((s) => s.role === "review").map((s) => `review-${s.round}.md`)]), ...logs]) files[name] = await runFile(ticket, name);
 		// A running step's usage so far (an ended step carries its own).
 		const steps = await Promise.all((ticket.steps ?? []).map(async (s) => (s.usage == null ? { ...s, usage: await factory.stepUsage(s.conversationId) } : s)));
-		return { ticket: { ...ticket, steps, events: ticket.events ?? [], paused: ticket.paused ?? null }, files, phases: PHASES };
+		return { ticket: { ...ticket, steps, events: ticket.events ?? [], paused: ticket.paused ?? null }, files, phases: factory.deps.config.lifecycle.phases.map((p) => ({ phase: p.key, label: p.label })), incident, claims: await factory.claims(), budget: budgetState(ticket, factory.deps.config.ticketBudgetUsd) };
 	};
 	/**
 	 * The dashboard's state as server-sent events: the overview, and the ticket named by ?ticket=,

@@ -91,6 +91,7 @@ describe("server", { timeout: 60_000 }, () => {
 		const view = await (await fetch(`${url}/api/lanes`)).json();
 		assert.ok(view.roles.includes("plan"));
 		assert.ok(view.catalog.some((m: { id: string; login: boolean }) => m.id === "faux/other-1" && m.login));
+		assert.equal(typeof view.catalog[0].images, "boolean", "the catalog says whether a model accepts images");
 		const noToken = await fetch(`${url}/api/lanes`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: "plan", model: "faux/other-1" }) });
 		assert.equal(noToken.status, 403);
 		assert.equal((await post("/api/lanes", { role: "plan", model: "bad-model" })).status, 400);
@@ -100,6 +101,62 @@ describe("server", { timeout: 60_000 }, () => {
 		assert.deepEqual(factory.deps.lanes.lanes.plan, ["faux/other-1", "faux/faux-1"], "the running factory uses it");
 		const reset = await (await post("/api/lanes", { role: "plan", reset: "spec" })).json();
 		assert.equal(reset.aliases.plan, "spec");
+	});
+
+	it("Decision ledger API lists, filters and exports JSONL, and retro reports RETRO=0", async () => {
+		const ledger = await (await fetch(`${url}/api/decisions?limit=5`)).json();
+		assert.ok(Array.isArray(ledger.records));
+		assert.equal(typeof ledger.total, "number");
+		const filtered = await (await fetch(`${url}/api/decisions?kind=route&limit=5`)).json();
+		assert.ok(filtered.records.every((d: { kind: string }) => d.kind === "route"));
+		const jsonl = await (await fetch(`${url}/api/decisions?format=jsonl&limit=3`)).text();
+		if (ledger.total > 0) assert.ok(jsonl.trim().split("\n").length <= 3);
+		const retro = await (await post("/api/retro", {})).json();
+		assert.equal(retro.skipped, true);
+		assert.match(retro.reason, /RETRO=0/);
+	});
+
+	it("Prompt API starts a local prompt ticket with an image attachment, and the GitHub issues endpoint answers", async () => {
+		const response = await post("/api/prompt", {
+			text: "The submit button is broken.",
+			title: "Submit button",
+			attachments: [{ name: "shot.png", mime: "image/png", contentBase64: Buffer.from("fake-image-bytes").toString("base64") }],
+			gate: true,
+		});
+		assert.equal(response.status, 200);
+		const started = (await response.json()) as { ticketId: string };
+		assert.match(started.ticketId, /^LOCAL-\d+$/);
+		const ticket = async () => (await (await fetch(`${url}/api/tickets/${started.ticketId}`)).json()).ticket;
+		for (let i = 0; i < 200 && (await ticket()).state !== "waiting_approval"; i++) await new Promise((r) => setTimeout(r, 50));
+		const t = await ticket();
+		assert.equal(t.state, "waiting_approval");
+		assert.equal(t.source.kind, "prompt");
+		assert.equal(t.attachments.length, 1);
+		assert.equal(t.attachments[0].path, "attachments/shot.png");
+		assert.equal((await readFile(`${t.run}/${t.attachments[0].path}`)).toString(), "fake-image-bytes");
+		await post(`/api/tickets/${started.ticketId}/stop`, {});
+		const github = await (await fetch(`${url}/api/github/issues?mine=1`)).json();
+		assert.equal(github.configured, false);
+		assert.deepEqual(github.issues, []);
+	});
+
+	it("Knowledge API: adds, lists, searches, updates and removes a document", async () => {
+		const empty = await (await fetch(`${url}/api/knowledge`)).json();
+		assert.deepEqual(empty.documents, []);
+		const added = await (await post("/api/knowledge", { id: "refund-policy", title: "Refund policy", content: "# Refund policy\n\nRefunds within thirty days." })).json();
+		assert.equal(added.document.id, "refund-policy");
+		assert.equal(added.documents.length, 1);
+		const searched = await (await fetch(`${url}/api/knowledge?q=refunds+within+thirty+days`)).json();
+		assert.ok(searched.search.hits.length > 0, JSON.stringify(searched));
+		assert.match(searched.search.hits[0].citation, /^dashboard#Refund policy$/);
+		const updated = await (await post("/api/knowledge", { action: "update", id: "refund-policy", content: "# Refund policy v2\n\nRefunds within sixty days." })).json();
+		assert.equal(updated.document.title, "Refund policy v2");
+		assert.equal((await post("/api/knowledge", { action: "update", id: "missing", content: "x" })).status, 400);
+		const removed = await (await post("/api/knowledge", { action: "remove", id: "refund-policy" })).json();
+		assert.equal(removed.removed, true);
+		assert.deepEqual(removed.documents, []);
+
+
 	});
 
 	it("with Choose models on, the run waits at Select models with your model, then goes on", async () => {
