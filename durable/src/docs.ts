@@ -154,6 +154,8 @@ export type Ticket = {
 	events: TicketEvent[];
 	/** Context7 docs_search queries used by this ticket (capped by CONTEXT7_MAX_QUERIES). */
 	docsQueries?: number;
+	/** The validated machine report of each stage step, by step name (handoffs.ts). */
+	handoffs?: Record<string, JsonObject>;
 	created: number;
 	updated: number;
 };
