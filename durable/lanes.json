@@ -25,6 +25,9 @@
     "test": "code",
     "docs": "code",
     "fix": "code",
-    "runtime": "review"
+    "runtime": "review",
+    "intent": "review",
+    "integrate": "coordinate",
+    "triage": "spec"
   }
 }
