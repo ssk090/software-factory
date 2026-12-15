@@ -2,7 +2,7 @@
 // everything in it (examples 06-harness, 13-recovery, 31-reload-and-restart): the ticket pipelines,
 // their agent steps, the Sentry sync and the tracker pickup. Opening it resumes all of them where the
 // last process stopped. Other clients (the CLI, the dashboard) talk to this process, never to the file.
-import { link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
@@ -27,11 +27,14 @@ import { containerName, dockerEnv, type EnvFactory, nodeEnvWith, reapOrphans, re
 import { cellEnv, git, gitIdentity, removeWorktree, useOriginUrl } from "./git.ts";
 import type { GitHost } from "./github.ts";
 import { chain, type Lanes, modelName, parseModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
-import { learn } from "./lessons.ts";
+import { learn, readLessons } from "./lessons.ts";
 import { createPipeline, duration, type PipelineInput, sumUsage } from "./pipeline.ts";
 import { FactoryAgent } from "./roles.ts";
 import { createSentrySync, mergeSync, type SentryApi, ticketFor } from "./sentry.ts";
 import { Throttle, type ThrottleStatus } from "./throttle.ts";
+import { validateAnswers, answersMarkdown, type AnswerInput } from "./answers.ts";
+import { buildDigest, type Audience, type Digest, type DigestTicket } from "./digest.ts";
+import { redact } from "./secrets.ts";
 import { TicketGone, type Tracker } from "./tracker.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -274,7 +277,7 @@ export class Factory {
 	}
 
 	/** Approve the spec of a ticket waiting at the gate. A note goes to the coder (and to the ticket). */
-	async approve(ref: string, note = ""): Promise<Ticket> {
+	async approve(ref: string, note = "", actor = "local"): Promise<Ticket> {
 		const ticketId = await this.deps.tracker.resolve(ref);
 		const before = await this.ticket(ticketId);
 		if (before === undefined) throw new Error(`the factory has not seen ticket ${ref}`);
@@ -283,9 +286,10 @@ export class Factory {
 			const ticket = (await tx.doc(TicketDoc, ticketId, ticketId)) as Ticket;
 			ticket.approved = { at: Date.now(), note: note.trim() };
 			ticket.updated = Date.now();
-			addEvent(ticket, { kind: "gate", text: `Spec approved${note.trim() ? `, with a note for the coder: ${note.trim().slice(0, 200)}` : ""}` });
+			addEvent(ticket, { kind: "gate", actor, text: `Spec approved by ${actor}${note.trim() ? `, with a note for the coder: ${note.trim().slice(0, 200)}` : ""}` });
 		}, context);
 		this.wake(ticketId); // the gate sees it now, not at its next poll
+		await this.recordAudit(actor, "ticket.approve", ticketId);
 		await this.deps.tracker.setStatus(ticketId, this.deps.config.statuses.approved).catch(() => undefined);
 		const after = (await this.ticket(ticketId))!;
 		// An approval for a ticket that is not waiting (its run ended at the gate earlier): build it now.
@@ -299,13 +303,13 @@ export class Factory {
 	 * Turn auto-approve on or off for a running ticket. On, the gate approves the spec and plan itself
 	 * (after any change you asked for), so the run continues to the PR; a ticket waiting there goes on now.
 	 */
-	async setAutoApprove(ref: string, on: boolean): Promise<Ticket> {
+	async setAutoApprove(ref: string, on: boolean, actor = "local"): Promise<Ticket> {
 		const ticketId = await this.deps.tracker.resolve(ref);
 		const ticket = await this.ticket(ticketId);
 		if (!(await this.live(ticket))) throw new Error(`ticket ${ref} is not running`);
 		await this.edit(ticketId, (t) => {
 			t.autoApprove = on;
-			addEvent(t, { kind: "gate", text: on ? "Auto-approve on: the spec and plan are approved without you" : "Auto-approve off: the build waits for your approval" });
+			addEvent(t, { kind: "gate", actor, text: on ? `Auto-approve on by ${actor}: the spec and plan are approved without you` : `Auto-approve off by ${actor}: the build waits for your approval` });
 		});
 		this.wake(ticketId);
 		return (await this.ticket(ticketId))!;
@@ -327,7 +331,7 @@ export class Factory {
 	 * Settings: put `model` first in the role's chain for every ticket, from the next step on. `model`
 	 * null: the role goes back to `resetTo`'s lane. Saved to LANES_FILE.
 	 */
-	async setLaneModel(role: string, model: string | null, resetTo?: string) {
+	async setLaneModel(role: string, model: string | null, resetTo?: string, actor = "local") {
 		const { lanes } = this.deps;
 		if (!roles(lanes).includes(role)) throw new Error(`no role "${role}"`);
 		if (model !== null) this.knownModel(model);
@@ -336,6 +340,7 @@ export class Factory {
 		if (this.deps.lanesFile) await saveLanes(this.deps.lanesFile, next);
 		Object.assign(lanes, next);
 		this.deps.log?.(`settings: ${role} ${before} -> ${model ?? `same as ${resetTo}`}`);
+		await this.recordAudit(actor, "settings.lane", `${role} ${before} -> ${model ?? `same as ${resetTo}`}`);
 		return this.lanesView();
 	}
 
@@ -348,7 +353,7 @@ export class Factory {
 	}
 
 	/** Your model for one role of a ticket (null: back to the default), or confirm the models so the run goes on. */
-	async setTicketModels(ref: string, change: { role?: string; model?: string | null; confirm?: boolean }) {
+	async setTicketModels(ref: string, change: { role?: string; model?: string | null; confirm?: boolean }, actor = "local") {
 		const ticketId = await this.deps.tracker.resolve(ref);
 		if ((await this.ticket(ticketId)) === undefined) throw new Error(`the factory has not seen ticket ${ref}`);
 		const { role, model, confirm } = change;
@@ -360,7 +365,7 @@ export class Factory {
 				if (typeof model === "string") own[role] = model;
 				else delete own[role];
 				t.models = own;
-				addEvent(t, { kind: "models", text: typeof model === "string" ? `You set ${role} to ${model}` : `${role} is back on its default model` });
+				addEvent(t, { kind: "models", actor, text: typeof model === "string" ? `${actor} set ${role} to ${model}` : `${actor} put ${role} back on its default model` });
 			}
 			if (confirm === true && t.modelsChosen !== true) {
 				t.modelsChosen = true;
@@ -377,15 +382,21 @@ export class Factory {
 	}
 
 	/** Stop a ticket: its pipeline and its running step are aborted; the worktree and branch stay. */
-	async stop(ref: string): Promise<void> {
+	async stop(ref: string, actor = "local"): Promise<void> {
 		const ticketId = await this.deps.tracker.resolve(ref);
 		const ticket = await this.ticket(ticketId);
 		if (ticket?.taskId == null) throw new Error(`ticket ${ref} is not running`);
 		await this.harness.abortTask(ticket.taskId as TaskId, context);
+		await this.edit(ticketId, (t) => {
+			if (t.pair) addEvent(t, { kind: "pair", actor, text: `Pair mode closed by ${actor} (stop)` });
+			t.pair = null;
+			addEvent(t, { kind: "control", actor, text: `Stopped by ${actor}` });
+		});
+		await this.recordAudit(actor, "ticket.stop", ticketId);
 	}
 
 	/** A message from you into the ticket's running agent step, placed after its current tool round. */
-	async steer(ref: string, text: string): Promise<{ step: string }> {
+	async steer(ref: string, text: string, actor = "local"): Promise<{ step: string }> {
 		const ticketId = await this.deps.tracker.resolve(ref);
 		const ticket = await this.ticket(ticketId);
 		const step = ticket?.steps.findLast((s) => s.status === "running");
@@ -393,7 +404,8 @@ export class Factory {
 		const conversation = await this.harness.conversation(step.conversationId as ConversationId, context);
 		if (conversation === undefined) throw new Error(`the conversation of ${step.name} is gone`);
 		await conversation.submit({ type: "input", content: `${STEER_PREFIX}\n\n${text.trim()}`, whenBusy: "steer" }, context);
-		await this.edit(ticketId, (t) => addEvent(t, { kind: "control", step: step.name, text: `Steer sent to ${step.name}: ${text.trim().slice(0, 300)}` }));
+		await this.edit(ticketId, (t) => addEvent(t, { kind: "control", step: step.name, actor, text: `Steer from ${actor} sent to ${step.name}: ${text.trim().slice(0, 300)}` }));
+		await this.recordAudit(actor, "ticket.steer", `${ticketId}: ${text.trim().slice(0, 200)}`);
 		return { step: step.name };
 	}
 
@@ -469,7 +481,7 @@ export class Factory {
 	 * model request waits (the step's current request and tool call finish). Nothing is lost; continue
 	 * with resume().
 	 */
-	async pause(ref: string, reason = "you"): Promise<Ticket> {
+	async pause(ref: string, reason = "you", actor = "you"): Promise<Ticket> {
 		const ticketId = await this.deps.tracker.resolve(ref);
 		const ticket = await this.ticket(ticketId);
 		if (!(await this.live(ticket))) throw new Error(`ticket ${ref} is not running`);
@@ -478,14 +490,14 @@ export class Factory {
 				t.paused = { at: Date.now(), reason };
 				const step = t.steps.findLast((s) => s.status === "running");
 				const where = step ? `; ${step.name} finishes its current request, then waits` : "";
-				addEvent(t, { kind: reason === BUDGET ? "budget" : "control", level: "warn", text: reason === BUDGET ? `Paused: ${this.throttle.budgetText()}${where}` : `Paused by ${reason}${where}` });
+				addEvent(t, { kind: reason === BUDGET ? "budget" : "control", level: "warn", actor, text: reason === BUDGET ? `Paused: ${this.throttle.budgetText()}${where}` : `Paused by ${reason}${where}` });
 			});
 		}
 		return (await this.ticket(ticketId))!;
 	}
 
 	/** Continue a paused ticket where it held. A ticket paused for the budget waits for the budget. */
-	async resume(ref: string, by = "you"): Promise<Ticket> {
+	async resume(ref: string, by = "you", actor?: string): Promise<Ticket> {
 		const ticketId = await this.deps.tracker.resolve(ref);
 		const ticket = await this.ticket(ticketId);
 		if (!ticket?.paused) throw new Error(`ticket ${ref} is not paused`);
@@ -495,11 +507,222 @@ export class Factory {
 			const held = Date.now() - t.paused.at;
 			const step = t.steps.findLast((s) => s.status === "running");
 			if (step) step.pausedMs = (step.pausedMs ?? 0) + held;
-			addEvent(t, { kind: t.paused.reason === BUDGET ? "budget" : "control", text: `Continued by ${by} after ${duration(held)}` });
+			addEvent(t, { kind: t.paused.reason === BUDGET ? "budget" : "control", actor: actor ?? by, text: `Continued by ${by} after ${duration(held)}` });
 			t.paused = null;
 		});
 		this.wake(ticketId);
 		return (await this.ticket(ticketId))!;
+	}
+
+	/** Append one json line to state/audit.jsonl (who did what, for multiplayer review). */
+	async recordAudit(actor: string, action: string, detail: string): Promise<void> {
+		await mkdir(this.deps.config.stateDir, { recursive: true });
+		await appendFile(join(this.deps.config.stateDir, "audit.jsonl"), `${JSON.stringify({ at: Date.now(), actor, action, detail })}\n`);
+	}
+
+	/**
+	 * Answer structured questions on a blocked or waiting ticket. Validates against questions, writes
+	 * RUN_DIR/answers.json and answers.md, records the answers on the ticket (locked after submit),
+	 * audits who answered, and wakes the waiting ticket so the answers reach the next prompt.
+	 */
+	async answer(ref: string, input: readonly AnswerInput[], actor = "local"): Promise<Ticket> {
+		const ticketId = await this.deps.tracker.resolve(ref);
+		const ticket = await this.ticket(ticketId);
+		if (ticket === undefined) throw new Error(`the factory has not seen ticket ${ref}`);
+		const questions = ticket.questions ?? [];
+		if (questions.length === 0) throw new Error(`ticket ${ref} has no structured questions`);
+		const result = validateAnswers(questions, input, ticket.answers ?? [], actor);
+		if (!result.ok) throw new Error(result.faults.join("; "));
+		if (ticket.run === null) throw new Error(`ticket ${ref} has no run folder`);
+		await mkdir(ticket.run, { recursive: true });
+		const answers = [...(ticket.answers ?? []), ...result.answers];
+		await writeFile(join(ticket.run, "answers.json"), `${JSON.stringify(answers, null, "\t")}\n`);
+		await writeFile(join(ticket.run, "answers.md"), answersMarkdown(questions, answers));
+		await this.edit(ticketId, (t) => {
+			t.answers = answers;
+			addEvent(t, { kind: "answer", actor, text: `${actor} answered ${result.answers.map((a) => `${a.id}=${a.key ?? a.text ?? ""}`).join(", ")}` });
+		});
+		await this.recordAudit(actor, "ticket.answer", `${ticketId}: ${result.answers.map((a) => `${a.id}=${a.key ?? a.text ?? ""}`).join(", ")}`);
+		const after = (await this.ticket(ticketId))!;
+		// Wake the waiting ticket: resume when paused, otherwise run the spec again with the answers in the prompt.
+		if (after.paused) await this.resume(ticketId, `answer from ${actor}`, actor);
+		else if (after.state === "blocked" && after.phase === "spec" && after.taskId !== null && (await this.harness.getTask(after.taskId as TaskId, context))?.state.status === "terminal") {
+			await this.start(ticketId, { gate: true });
+		}
+		return (await this.ticket(ticketId))!;
+	}
+
+	/** Pair mode view: the ticket's worktree and run folder only, with the visitor and expiry time. */
+	async pairWorkspace(ref: string): Promise<{ ticketId: string; worktree: string; run: string; by: string; at: number; expiresAt: number; note: string }> {
+		const ticketId = await this.deps.tracker.resolve(ref);
+		const ticket = await this.ticket(ticketId);
+		if (ticket?.pair == null || ticket.worktree === null || ticket.run === null) throw new Error(`ticket ${ref} has no open pair workspace`);
+		return {
+			ticketId, worktree: ticket.worktree, run: ticket.run, by: ticket.pair.by, at: ticket.pair.at,
+			expiresAt: ticket.pair.lastSeen + this.deps.config.pairTimeoutMin * 60_000,
+			note: "Workspace is this ticket's worktree and run folder only. No factory keys or state files. One visitor.",
+		};
+	}
+
+	/** Start pair mode: pause the ticket at the next safe point, keep the step conversation, open the workspace. */
+	async pairStart(ref: string, actor = "local"): Promise<ReturnType<Factory["pairWorkspace"]> extends Promise<infer T> ? T : never> {
+		const ticketId = await this.deps.tracker.resolve(ref);
+		const ticket = await this.ticket(ticketId);
+		if (ticket === undefined) throw new Error(`the factory has not seen ticket ${ref}`);
+		if (ticket.worktree === null || ticket.run === null) throw new Error(`ticket ${ref} has no worktree yet`);
+		if (ticket.pair) throw new Error(`ticket ${ref} already has a pair visitor (${ticket.pair.by})`);
+		if (ticket.paused === null && (await this.live(ticket))) await this.pause(ticketId, "pair mode", actor);
+		const now = Date.now();
+		await this.edit(ticketId, (t) => {
+			t.pair = { at: now, by: actor, lastSeen: now };
+			addEvent(t, { kind: "pair", actor, text: `${actor} opened pair mode on ${ticket.worktree} (run ${ticket.run}); timeout ${this.deps.config.pairTimeoutMin}m` });
+		});
+		await this.recordAudit(actor, "pair.start", ticketId);
+		return this.pairWorkspace(ticketId);
+	}
+
+	/** Touch the pair workspace so an active visitor is not timed out. */
+	async pairTouch(ref: string): Promise<void> {
+		const ticketId = await this.deps.tracker.resolve(ref);
+		await this.edit(ticketId, (t) => { if (t.pair) t.pair.lastSeen = Date.now(); });
+	}
+
+	/** Hand back from pair mode: write RUN_DIR/handoff-N.md with diff, files and note, push safely, resume and tell the agent. */
+	async pairHandback(ref: string, input: { note?: string }, actor = "local"): Promise<{ handoff: string; files: string[]; resumed: boolean }> {
+		const { config } = this.deps;
+		const ticketId = await this.deps.tracker.resolve(ref);
+		const ticket = await this.ticket(ticketId);
+		if (ticket?.pair == null) throw new Error(`ticket ${ref} has no open pair workspace`);
+		if (ticket.pair.by !== actor) throw new Error(`ticket ${ref} pair workspace belongs to ${ticket.pair.by}`);
+		if (ticket.worktree === null || ticket.run === null) throw new Error(`ticket ${ref} has no worktree`);
+		const worktree = ticket.worktree;
+		const run = ticket.run;
+		const branch = ticket.branch;
+		const files = (await git(worktree, "status", "--porcelain")).stdout.split("\n").map((l) => l.slice(3).trim()).filter((l) => l !== "");
+		const diff = redact((await git(worktree, "diff", "HEAD")).stdout).text.slice(0, 100_000);
+		const n = (ticket.handoffs ?? 0) + 1;
+		const file = join(run, `handoff-${n}.md`);
+		const note = (input.note ?? "").trim();
+		await writeFile(file, `# Handoff ${n}\n\nBy: ${actor}\nAt: ${new Date().toISOString()}\n\n## Note\n${note === "" ? "(no note)" : note}\n\n## Files changed\n${files.length === 0 ? "(none)" : files.map((f) => `- ${f}`).join("\n")}\n\n## Diff\n\`\`\`diff\n${diff}\n\`\`\`\n`);
+		// If the person committed, verify the branch before the factory pushes it (no force).
+		let pushed = false;
+		if (branch !== null) {
+			await git(worktree, "fetch", "-q", "origin", branch).catch(() => undefined);
+			const ahead = Number((await git(worktree, "rev-list", "--count", `origin/${branch}..HEAD`)).stdout.trim() || "0");
+			if (ahead > 0) {
+				let verifyOk = true;
+				if (config.verifyCmd !== "") {
+					const env = (this.deps.envFor ?? (config.sandbox === "docker" ? dockerEnv : nodeEnvWith(config.indexDir)))({
+						worktree, run, cell: cellEnv({ cid: ticket.cid, slot: ticket.slot ?? 0, hooksDir: join(run, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity: await gitIdentity(config.repo) }),
+						container: containerName(config, ticket.cid),
+					});
+					const out = await env.exec(config.verifyCmd, { cwd: worktree, timeout: Math.max(1, Math.round(config.agentTimeoutMs / 1000)) }, context).catch(() => null);
+					verifyOk = out !== null && out.ok && out.value.exitCode === 0;
+				}
+				if (verifyOk) {
+					await git(worktree, "push", "-q", "origin", `HEAD:refs/heads/${branch}`);
+					pushed = true;
+				} else await this.edit(ticketId, (t) => addEvent(t, { kind: "pair", level: "error", actor, text: "Human commits were not pushed: VERIFY_CMD failed after pair handback" }));
+			}
+		}
+		let resumed = false;
+		if (ticket.paused !== null && !this.throttle.budgetReached()) {
+			await this.resume(ticketId, `handback by ${actor}`, actor).then(() => { resumed = true; }, () => undefined);
+		}
+		// Send the handoff into the step conversation so the agent continues with the human changes.
+		const step = ticket.steps.findLast((s) => s.conversationId !== undefined);
+		if (step !== undefined) {
+			const handle = await this.harness.conversation(step.conversationId as ConversationId, context).catch(() => undefined);
+			if (handle !== undefined) {
+				await handle.submit({ type: "input", whenBusy: "steer", content: `Pair handback from ${actor}. Read RUN_DIR/handoff-${n}.md and continue with the human's changes.${note === "" ? "" : ` Note: ${note}`}${pushed ? " Their commits were verified and pushed." : ""}`, requestId: `handback:${ticketId}:${n}` }, context).catch(() => undefined);
+			}
+		}
+		await this.edit(ticketId, (t) => {
+			const old = t.pair;
+			t.pair = null;
+			t.handoffs = n;
+			addEvent(t, { kind: "pair", actor, text: `${actor} handed back pair mode after ${duration(Date.now() - (old?.at ?? Date.now()))}: ${files.length} file(s), handoff-${n}.md${pushed ? ", commits pushed" : ""}${resumed ? ", ticket resumed" : ""}` });
+		});
+		await this.recordAudit(actor, "pair.handback", `${ticketId}: ${files.length} file(s), handoff-${n}.md`);
+		return { handoff: file, files, resumed };
+	}
+
+	/** End pair mode without handback (visitor leaves or admin closes). */
+	async pairEnd(ref: string, actor = "local"): Promise<void> {
+		const ticketId = await this.deps.tracker.resolve(ref);
+		await this.edit(ticketId, (t) => {
+			if (!t.pair) return;
+			addEvent(t, { kind: "pair", actor, text: `${actor} ended pair mode (${t.pair.by}) after ${duration(Date.now() - t.pair.at)}` });
+			t.pair = null;
+		});
+		await this.recordAudit(actor, "pair.end", ticketId);
+	}
+
+	/** Close pair workspaces idle past PAIR_TIMEOUT_MIN. Returns the ticket ids closed. */
+	async checkPairTimeouts(now = Date.now()): Promise<string[]> {
+		const limit = this.deps.config.pairTimeoutMin * 60_000;
+		const closed: string[] = [];
+		for (const ticket of await this.tickets()) {
+			if (!ticket.pair || now - ticket.pair.lastSeen <= limit) continue;
+			await this.edit(ticket.id, (t) => {
+				if (!t.pair || now - t.pair.lastSeen <= limit) return;
+				addEvent(t, { kind: "pair", level: "warn", text: `Pair mode closed after ${this.deps.config.pairTimeoutMin}m idle (${t.pair.by})` });
+				t.pair = null;
+			});
+			await this.recordAudit("factory", "pair.timeout", ticket.id);
+			closed.push(ticket.id);
+		}
+		return closed;
+	}
+
+	/**
+	 * Build and store the factory digest for a period and audience. Only merged/closed work (plus
+	 * blocked/needs-decision items) in the period is included; empty periods write nothing; a repeated
+	 * run for the same period returns the stored message id (idempotent).
+	 */
+	async runDigest(input: { from: string; to: string; audience?: Audience; includeHighlights?: boolean; now?: number }): Promise<{ created: boolean; empty: boolean; duplicate: boolean; path: string | null; messageId: string | null; digest: Digest }> {
+		const { config } = this.deps;
+		const audience = input.audience ?? "engineering";
+		const now = input.now ?? Date.now();
+		const fromMs = Number.isFinite(Date.parse(input.from)) ? Date.parse(input.from) : now - 86_400_000;
+		const toMs = Number.isFinite(Date.parse(input.to)) ? Date.parse(input.to) + 86_400_000 - 1 : now;
+		const tickets = await this.tickets();
+		const rows: DigestTicket[] = [];
+		for (const t of tickets) {
+			if (t.run === null) continue;
+			const merged = t.human?.state === "MERGED" || t.human?.state === "CLOSED";
+			const inPeriod = merged ? (t.human!.at >= fromMs && t.human!.at <= toMs) : (t.updated >= fromMs && t.updated <= toMs);
+			if (!inPeriod) continue;
+			const needsDecision = t.state === "waiting_approval" || (t.state === "blocked" && (t.specStatus === "NEEDS_INPUT" || (t.questions ?? []).length > 0));
+			const blocked = t.state === "blocked" && !needsDecision;
+			if (!merged && !needsDecision && !blocked && !(input.includeHighlights === true && t.state === "in_review")) continue;
+			const body = await readFile(join(t.run, "pr-body.md"), "utf8").catch(() => "");
+			const docs = await readFile(join(t.run, "docs.md"), "utf8").catch(() => "");
+			const summary = body.split(/(?:^|\n)## Summary\r?\n/)[1]?.split(/\n## /)[0]?.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("- ")) ?? [];
+			const docsLines = docs.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("- ")).slice(0, 5);
+			const lastStep = t.steps.at(-1);
+			rows.push({
+				id: t.id, cid: t.cid, title: redact(t.title).text, url: t.url, pr: t.pr, state: t.state,
+				humanState: t.human?.state ?? null, at: t.updated,
+				risk: null, summary: summary.map((l) => redact(l).text), docs: docsLines.map((l) => redact(l).text),
+				judgeScore: t.judge?.score ?? null, reviewPass: t.reviews.length > 0 && t.reviews.at(-1)?.verdict === "PASS",
+				blocked: t.blocked === null ? null : redact(t.blocked).text, needsDecision, spendUsd: lastStep?.usage?.cost ?? 0,
+			});
+		}
+		const digest = buildDigest({ from: input.from, to: input.to, audience, tickets: rows, now });
+		const empty = digest.sections.shipped.length === 0 && digest.sections.docs.length === 0 && digest.sections.needsDecision.length === 0 && digest.sections.blocked.length === 0;
+		const dir = join(config.stateDir, "digests");
+		if (empty) return { created: false, empty: true, duplicate: false, path: null, messageId: null, digest };
+		await mkdir(dir, { recursive: true });
+		const base = join(dir, digest.periodKey);
+		const metaFile = `${base}.json`;
+		const existing = await readFile(metaFile, "utf8").then((t) => JSON.parse(t) as { messageId: string; hash: string }, () => null);
+		if (existing !== null) return { created: false, empty: false, duplicate: true, path: `${base}.md`, messageId: existing.messageId, digest };
+		await writeFile(`${base}.md`, digest.markdown);
+		const messageId = `${digest.periodKey}-${digest.hash}`;
+		await writeFile(metaFile, `${JSON.stringify({ messageId, hash: digest.hash, from: input.from, to: input.to, audience, createdAt: now, message: `Digest ${input.from} to ${input.to} (${audience})` }, null, "\t")}\n`);
+		await this.recordAudit("factory", "digest.create", digest.periodKey);
+		return { created: true, empty: false, duplicate: false, path: `${base}.md`, messageId, digest };
 	}
 
 	/**
@@ -538,6 +761,7 @@ export class Factory {
 
 	/** Every 15 s: pause running tickets when the budget runs out; continue them when it is back. */
 	private async watchBudget(): Promise<void> {
+		await this.checkPairTimeouts().catch(() => undefined);
 		const reached = this.throttle.budgetReached();
 		for (const ticket of await this.tickets()) {
 			if (reached && !ticket.paused && (await this.live(ticket)) && ticket.state !== "waiting_approval") await this.pause(ticket.id, BUDGET);

@@ -18,6 +18,7 @@ import { git } from "./git.ts";
 import { Metrics } from "./metrics.ts";
 import { PHASES } from "./pipeline.ts";
 import { score } from "./sentry.ts";
+import { type Actor, atLeast, authenticate, loadUsers, LOCAL_ACTOR } from "./users.ts";
 import { type ConnectionKind, removeAgent, saveAgent, saveSetup, setAgentEnabled, setupView, testConnection } from "./setup.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -152,7 +153,7 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 	const mermaidFile = join(dirname(options.dashboardFile), "vendor", "mermaid.min.js");
 	let mermaid: Buffer | null = null;
 
-	const authorized = (req: IncomingMessage) => {
+	const authorized = async (req: IncomingMessage): Promise<Actor> => {
 		const host = (req.headers.host ?? "").toLowerCase().replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
 		if (!allowed.has(host)) throw new HttpFail(421, "unknown Host");
 		if (dash.password !== "") {
@@ -160,7 +161,19 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			const given = auth.startsWith("Basic ") ? Buffer.from(auth.slice(6), "base64").toString("utf8").split(":").slice(1).join(":") : "";
 			if (!same(given, dash.password)) throw new HttpFail(401, "password required");
 		}
+		const cfg = factory.deps.config;
+		if (cfg.authMode === "users") {
+			const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? "")?.[1] ?? "";
+			const rawToken = String(req.headers["x-user-token"] ?? "").trim() || bearer.trim();
+			const actor = await authenticate(cfg.usersFile, rawToken);
+			if (actor === null) throw new HttpFail(401, "user token required");
+			return actor;
+		}
 		if (req.method === "POST" && !same(String(req.headers["x-factory-token"] ?? ""), token)) throw new HttpFail(403, "missing or wrong X-Factory-Token");
+		return LOCAL_ACTOR;
+	};
+	const need = (actor: Actor, role: Actor["role"]) => {
+		if (!atLeast(actor, role)) throw new HttpFail(403, `role ${actor.role} cannot do this (needs ${role})`);
 	};
 
 	const json = (res: ServerResponse, status: number, value: unknown) => {
@@ -169,7 +182,7 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 	};
 
 	const route = async (req: IncomingMessage, res: ServerResponse) => {
-		authorized(req);
+		const actor = await authorized(req);
 		const url = new URL(req.url ?? "/", "http://dashboard");
 		const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
 		const method = req.method ?? "GET";
@@ -193,9 +206,25 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 		if (parts[0] !== "api") throw new HttpFail(404, "not found");
 		const [, area, key, action] = parts;
 
+		if (method === "GET" && area === "me") return json(res, 200, { actor, authMode: factory.deps.config.authMode });
+		if (method === "GET" && area === "users") {
+			need(actor, "admin");
+			const doc = await loadUsers(factory.deps.config.usersFile);
+			return json(res, 200, { users: doc.users.map((u) => ({ name: u.name, role: u.role, created: u.created })) });
+		}
+		if (method === "GET" && area === "digest") {
+			const q = url.searchParams;
+			const to = q.get("to") ?? new Date().toISOString().slice(0, 10);
+			const from = q.get("from") ?? new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+			const audience = q.get("audience");
+			return json(res, 200, await factory.runDigest({ from, to, audience: audience === "product" || audience === "sales" || audience === "support" || audience === "engineering" ? audience : "engineering", includeHighlights: q.get("highlights") === "1" }));
+		}
 		if (method === "GET" && area === "overview") return json(res, 200, await overview());
 		// Onboarding: the setup and its checks. Secrets leave as a mask only.
-		if (area === "setup" && method === "GET") return json(res, 200, await setupView(factory.deps.config));
+		if (area === "setup" && method === "GET") {
+			need(actor, "admin");
+			return json(res, 200, await setupView(factory.deps.config));
+		}
 		if (area === "setup" && key === "test" && method === "POST") {
 			const input = await body(req);
 			const kind = str(input.kind, "kind", 20) as ConnectionKind;
@@ -203,6 +232,7 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			return json(res, 200, await testConnection(factory.deps.config, kind));
 		}
 		if (area === "setup" && method === "POST") {
+			need(actor, "admin");
 			// A non-local dashboard already needs DASH_PASSWORD to start. Refuse secrets without it anyway.
 			if (!loopback && dash.password === "") throw new HttpFail(409, "set DASH_PASSWORD before you save secrets on a non-local dashboard");
 			const input = await body(req);
@@ -216,6 +246,7 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			return json(res, 200, { ...result, view: await setupView(factory.deps.config) });
 		}
 		if (area === "agents" && method === "POST") {
+			need(actor, "admin");
 			const input = await body(req);
 			const role = str(input.role, "role", 40);
 			const bad = (e: unknown) => {
@@ -239,6 +270,7 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 		if (method === "GET" && area === "graph") return json(res, 200, await factory.graph());
 		if (area === "lanes" && method === "GET") return json(res, 200, await factory.lanesView());
 		if (area === "lanes" && method === "POST") {
+			need(actor, "admin");
 			const input = await body(req);
 			const role = str(input.role, "role", 40);
 			const model = typeof input.model === "string" ? input.model : null;
@@ -280,38 +312,75 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			if (method === "POST") {
 				const input = await body(req);
 				if (action === "start") {
+					need(actor, "requester");
 					return json(res, 200, await factory.start(ticketId, { gate: input.gate !== false, build: input.build === true, fresh: input.fresh === true, autoApprove: input.autoApprove === true, pickModels: input.pickModels === true }));
 				}
 				if (action === "models") {
 					const change = { role: typeof input.role === "string" ? input.role : undefined, model: typeof input.model === "string" ? input.model : null, confirm: input.confirm === true };
-					return json(res, 200, await factory.setTicketModels(ticketId, change).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
+					return json(res, 200, await factory.setTicketModels(ticketId, change, actor.name).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
 				}
-				if (action === "approve") return json(res, 200, await factory.approve(ticketId, typeof input.note === "string" ? input.note.slice(0, 20_000) : ""));
-				if (action === "stop") return json(res, 200, (await factory.stop(ticketId), { ok: true }));
+				if (action === "approve") {
+					need(actor, "approver");
+					return json(res, 200, await factory.approve(ticketId, typeof input.note === "string" ? input.note.slice(0, 20_000) : "", actor.name));
+				}
+				if (action === "stop") {
+					need(actor, "operator");
+					return json(res, 200, (await factory.stop(ticketId, actor.name), { ok: true }));
+				}
+				if (action === "answers" || action === "answer") {
+					need(actor, "requester");
+					const list = Array.isArray(input.answers) ? input.answers : [input];
+					const parsed = list.map((x) => ({ id: str((x as { id?: unknown }).id, "id", 200), key: typeof (x as { key?: unknown }).key === "string" ? (x as { key: string }).key : undefined, text: typeof (x as { text?: unknown }).text === "string" ? (x as { text: string }).text : undefined }));
+					return json(res, 200, await factory.answer(ticketId, parsed, actor.name).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
+				}
+				if (action === "pair") {
+					need(actor, "operator");
+					const kind = typeof input.pairAction === "string" ? input.pairAction : "start";
+					if (kind === "start") return json(res, 200, await factory.pairStart(ticketId, actor.name));
+					if (kind === "show") return json(res, 200, await factory.pairWorkspace(ticketId).catch((e: unknown) => { throw new HttpFail(404, e instanceof Error ? e.message : String(e)); }));
+					if (kind === "handback") return json(res, 200, await factory.pairHandback(ticketId, { note: typeof input.note === "string" ? input.note.slice(0, 4000) : "" }, actor.name));
+					if (kind === "end") return json(res, 200, (await factory.pairEnd(ticketId, actor.name), { ok: true }));
+					if (kind === "touch") return json(res, 200, (await factory.pairTouch(ticketId), { ok: true }));
+					throw new HttpFail(400, "pairAction must be start, handback, end or touch");
+				}
 				// Not running, not paused, or the budget is spent: the request conflicts with the ticket's state.
 				const conflict = (error: unknown): never => {
 					throw new HttpFail(409, error instanceof Error ? error.message : String(error));
 				};
-				if (action === "auto-approve") return json(res, 200, await factory.setAutoApprove(ticketId, input.on !== false).catch(conflict));
-				if (action === "pause") return json(res, 200, await factory.pause(ticketId).catch(conflict));
+				if (action === "auto-approve") {
+					need(actor, "approver");
+					return json(res, 200, await factory.setAutoApprove(ticketId, input.on !== false, actor.name).catch(conflict));
+				}
+				if (action === "pause") {
+					need(actor, "operator");
+					return json(res, 200, await factory.pause(ticketId, "you", actor.name).catch(conflict));
+				}
 				if (action === "forget") return json(res, 200, await factory.forget(ticketId).catch(conflict));
 				if (action === "revise") {
 					const file = str(input.file, "file", 20);
 					const comment = str(input.comment, "comment", 4000);
 					return json(res, 200, await factory.revise(ticketId, { file, quote: typeof input.quote === "string" ? input.quote : "", comment }).catch(conflict));
 				}
-				if (action === "resume") return json(res, 200, await factory.resume(ticketId).catch(conflict));
-				if (action === "steer") return json(res, 200, await factory.steer(ticketId, str(input.text, "text")));
+				if (action === "resume") {
+					need(actor, "operator");
+					return json(res, 200, await factory.resume(ticketId, `you (${actor.name})`, actor.name).catch(conflict));
+				}
+				if (action === "steer") {
+					need(actor, "requester");
+					return json(res, 200, await factory.steer(ticketId, str(input.text, "text"), actor.name));
+				}
 			}
 		}
 		if (area === "sentry" && method === "POST") {
 			await body(req);
+			need(actor, "requester");
 			if (key === "sync" && action === undefined) return json(res, 200, await factory.syncSentry());
 			if (key !== undefined && action === "fix") return json(res, 200, await factory.fixIssue(id(key)));
 			if (key !== undefined && action === "dismiss") return json(res, 200, (await factory.triage(id(key), "dismissed"), { ok: true }));
 			if (key !== undefined && action === "restore") return json(res, 200, (await factory.triage(id(key), "new"), { ok: true }));
 		}
 		if (area === "gc" && method === "POST") {
+			need(actor, "admin");
 			await body(req);
 			return json(res, 200, { removed: await factory.gc() });
 		}

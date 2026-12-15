@@ -46,6 +46,11 @@ export type Config = {
 	readonly statuses: Statuses;
 	readonly specGate: boolean;
 	readonly maxReviewRounds: number;
+	/** AUTH_MODE=local keeps the single-user dash token; users requires per-user tokens from usersFile. */
+	readonly authMode: "local" | "users";
+	readonly usersFile: string;
+	/** PAIR_TIMEOUT_MIN: pair mode closes after this many idle minutes. */
+	readonly pairTimeoutMin: number;
 	/** A judge score below this keeps the PR a draft (JUDGE_MIN_SCORE, 0: no score gate). */
 	readonly judgeMinScore: number;
 	readonly maxParallel: number;
@@ -176,6 +181,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		},
 		specGate: flag(env.SPEC_GATE, true),
 		maxReviewRounds: Math.max(1, num(env.MAX_REVIEW_ROUNDS, 2, "MAX_REVIEW_ROUNDS")),
+		authMode: env.AUTH_MODE === "users" ? "users" : "local",
+		usersFile: env.USERS_FILE || join(dataDir, "state", "users.json"),
+		pairTimeoutMin: Math.max(1, num(env.PAIR_TIMEOUT_MIN, 30, "PAIR_TIMEOUT_MIN")),
 		judgeMinScore: num(env.JUDGE_MIN_SCORE, 3, "JUDGE_MIN_SCORE"),
 		maxParallel: Math.max(1, num(env.MAX_PARALLEL, 1, "MAX_PARALLEL")),
 		slots: Math.max(1, num(env.SLOTS, 8, "SLOTS")),

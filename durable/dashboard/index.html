@@ -2576,6 +2576,10 @@
             ><span class="label">Factory runs</span
             ><span id="n-runs" class="count muted"></span>
           </button>
+          <button data-tab="digest" title="Digest">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v16H4z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg
+            ><span class="label">Digest</span>
+          </button>
           <button data-tab="perf" title="Performance">
             <svg
               class="ic"
@@ -2770,6 +2774,23 @@
                 </thead>
                 <tbody id="run-rows"></tbody>
               </table>
+            </section>
+            <section class="card" id="tab-digest" hidden>
+              <div class="bar">
+                <h2>Factory digest</h2>
+                <span class="grow"></span>
+                <input type="date" id="digest-from" aria-label="From" />
+                <input type="date" id="digest-to" aria-label="To" />
+                <select id="digest-audience" aria-label="Audience">
+                  <option value="engineering">Engineering</option>
+                  <option value="product">Product</option>
+                  <option value="sales">Sales</option>
+                  <option value="support">Support</option>
+                </select>
+                <button class="act primary" id="digest-load">Load digest</button>
+              </div>
+              <div id="digest-note" class="muted"></div>
+              <pre id="digest-body" class="md" style="white-space: pre-wrap"></pre>
             </section>
             <div id="tab-quality" hidden>
               <div class="bar">
@@ -3082,15 +3103,19 @@
               : `${Math.round(s / 86400)}d ago`;
       };
       async function api(path, body) {
+        let userToken = "";
+        try { userToken = localStorage.getItem("sf.userToken") || ""; } catch { /* optional */ }
+        const baseHeaders = userToken ? { "X-User-Token": userToken } : {};
         const r = await fetch(
           path,
           body === undefined
-            ? {}
+            ? { headers: baseHeaders }
             : {
                 method: "POST",
                 headers: {
                   "Content-Type": "application/json",
                   "X-Factory-Token": TOKEN,
+                  ...baseHeaders,
                 },
                 body: JSON.stringify(body),
               },
@@ -3282,6 +3307,7 @@
             "sentry",
             "sprint",
             "runs",
+            "digest",
             "perf",
             "quality",
             "settings",
@@ -3290,6 +3316,7 @@
             $(`tab-${name}`).hidden = name !== tab;
           replay($(`tab-${tab}`), "view-in");
           if (tab === "sprint") loadSprint(false);
+          if (tab === "digest") loadDigest();
           if (tab === "perf") loadPerf();
           if (tab === "quality") loadQuality();
           if (tab === "onboarding") loadOnboarding();
@@ -5929,6 +5956,7 @@
               : null,
           ),
         );
+        if (t.pair) box.push(el("div", { class: "notice" }, `Pair mode: ${t.pair.by} holds workspace ${t.worktree} (run ${t.run}) since ${clock(t.pair.at)}. Hand back to resume the agent.`));
         if (t.paused)
           box.push(
             el(
@@ -5940,6 +5968,31 @@
             ),
           );
         if (t.blocked) box.push(el("div", { class: "error" }, t.blocked));
+        if ((t.questions || []).length > 0) {
+          const answered = new Map((t.answers || []).map((a) => [a.id, a]));
+          const qbox = el("div", { class: "card", style: "padding:10px; margin-bottom:8px" }, el("strong", {}, "Questions for you"));
+          for (const q of t.questions) {
+            const prior = answered.get(q.id);
+            if (prior) {
+              const opt = q.options.find((o) => o.key === prior.key);
+              qbox.append(el("div", { class: "muted", style: "margin:6px 0" }, `${q.id}: ${q.question} -> ${prior.key ? `${prior.key} (${opt?.label || ""})` : prior.text} (by ${prior.by})`));
+              continue;
+            }
+            const field = el("input", { type: "text", placeholder: "Other (free text)", "aria-label": `${q.id} other answer` });
+            const save = async (input) => {
+              btn.disabled = true;
+              try { await api(`/api/tickets/${encodeURIComponent(t.id)}/answers`, { answers: [{ id: q.id, ...input }] }); flash(`Answered ${q.id}`); await refresh(); await drawDetail(true); }
+              catch (e) { flash(e.message, true); btn.disabled = false; }
+            };
+            const btn = el("button", { class: "act primary sm", onclick: () => { const text = field.value.trim(); if (text) save({ text }); } }, "Submit answer");
+            const options = el("div", { class: "bar", style: "gap:6px; flex-wrap:wrap" });
+            for (const o of q.options) {
+              options.append(el("button", { class: "act sm", title: o.detail || o.label, onclick: () => save({ key: o.key }) }, `${o.key}: ${o.label}`));
+            }
+            qbox.append(el("div", { style: "margin:8px 0" }, el("div", {}, el("strong", {}, `${q.id}: `), q.question), q.why ? el("div", { class: "muted" }, q.why) : null, options, q.allowOther ? el("div", { class: "bar", style: "margin-top:6px; gap:6px" }, field, btn) : null));
+          }
+          box.push(qbox);
+        }
         const buttons = el("div", { class: "bar" });
         const DONE = {
           pause: "paused",
@@ -8147,6 +8200,20 @@
           : "";
       }
 
+
+      // ---- Digest ----
+      async function loadDigest() {
+        const from = $("digest-from").value || new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+        const to = $("digest-to").value || new Date().toISOString().slice(0, 10);
+        const audience = $("digest-audience").value;
+        $("digest-note").textContent = "Loading...";
+        try {
+          const r = await api(`/api/digest?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&audience=${encodeURIComponent(audience)}`);
+          $("digest-note").textContent = r.empty ? `No digest: nothing merged or blocked from ${from} to ${to}.` : `${r.created ? "Stored" : r.duplicate ? "Already stored (not posted twice)" : "Loaded"}: ${r.path || ""}${r.messageId ? ` (${r.messageId})` : ""}`;
+          $("digest-body").textContent = r.empty ? "" : r.digest.markdown;
+        } catch (e) { $("digest-note").textContent = e.message; }
+      }
+      $("digest-load").addEventListener("click", () => loadDigest());
       // ---- refresh ----
       // Never redraw under your cursor: a steer or an approval note you are typing stays.
       const typing = () =>

@@ -188,6 +188,10 @@ export type Behaviour = {
 	docsBash?: string;
 	/** Extra bash for the PR summary writer before it answers (e.g. an uncommitted change in the worktree). */
 	summaryBash?: string;
+	/** The spec writer asks for answers: spec.md ends STATUS: NEEDS_INPUT with these questions.json contents. */
+	specNeedsInput?: string;
+	/** Called with the spec writer's messages (a test of the answers reaching its next prompt). */
+	onSpec?: (messages: readonly Message[]) => void;
 	/** The plan.md TEST_CMD line (the command that proves the tests are red). */
 	testCmd?: string;
 	/** The test writer leaves its test uncommitted: this bash replaces its commit. */
@@ -217,6 +221,7 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		const write = (path: string, content: string) => fauxAssistantMessage(fauxToolCall("write", { path, content }, { id: `w${messages.length}` }), { stopReason: "toolUse" });
 		if (prompt.includes("# Agent: coder")) behaviour.onCoder?.(messages);
 		if (prompt.includes("# Agent: code reviewer")) behaviour.onReview?.(messages);
+		if (prompt.includes("# Agent: spec writer")) behaviour.onSpec?.(messages);
 		const lastResult = messages.findLast((m) => m.role === "toolResult");
 		// A change asked at the gate, sent to the agent that wrote the file (a later user message).
 		const last = messages.at(-1);
@@ -236,8 +241,13 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			behaviour.onInterrupted?.(text(lastResult));
 			return bash(`echo code >> file.txt && git add file.txt && git commit -qm "code after restart"`);
 		}
+		if (acted && prompt.includes("# Agent: spec writer") && prompt.includes("Answers from the requester")) return write(`${run}/spec.md`, "AC-1: it works\nSTATUS: READY\n");
 		if (acted) return done(`Done (${messages.filter((m) => m.role === "toolResult").length} tool results).`);
 		if (prompt.includes("# Agent: spec writer")) {
+			if (prompt.includes("Answers from the requester")) return write(`${run}/spec.md`, "AC-1: it works\nSTATUS: READY\n");
+			if (behaviour.specNeedsInput !== undefined) {
+				return bash(`printf '%b' ${JSON.stringify("AC-1: it works\nSTATUS: NEEDS_INPUT\n")} > ${run}/spec.md && printf '%s' ${JSON.stringify(behaviour.specNeedsInput)} > ${run}/questions.json`);
+			}
 			return write(`${run}/spec.md`, behaviour.badSpec ? "We are leveraging a robust approach in order to facilitate it.\nSTATUS: READY\n" : "AC-1: it works\nSTATUS: READY\n");
 		}
 		if (prompt.includes("# Agent: planner")) return write(`${run}/plan.md`, `plan: AC-1 -> ac1.test\n${behaviour.testCmd ? `TEST_CMD: ${behaviour.testCmd}\n` : ""}${behaviour.coderBackend ? `Repos: repo (form, list), ${behaviour.coderBackend} (field)\n` : ""}`);
