@@ -17,14 +17,14 @@ conversation when the factory runs again.
 | test writer | `test.md` | spec, plan | failing tests committed first, `tests.md` |
 | coder | `code.md` | spec, plan, tests, comments | commits that make the tests pass, or `blocked.md` |
 | docs writer | `docs.md` (optional) | diff, spec | docs commits, `docs.md` |
-| PR summary writer | `pr-summary.md` | commits, diff, spec, reviews | `pr-title.txt`, `pr-body.md` |
+| PR summary writer | `pr-summary.md` | commits, diff, spec, reviews | `pr-title.txt`, `pr-body.md` (Summary, Architecture change, Risk, Security analysis, Performance impact, Third-party systems, ...), `pr-summary.json` (structured risk for the merge gate) |
 | code reviewer | `review.md` | diff, spec, earlier reviews | `review-N.md` (ends with VERDICT: PASS or FIX) |
-| runtime checker | `runtime.md` | diff, spec, plan | `runtime.md` (ends with VERDICT: PASS or FAIL). Only with RUNTIME_CHECK=1 and a UI change |
+| runtime checker | `runtime.md` | diff, spec, plan | `runtime.md` (ends with VERDICT: PASS or FAIL), screenshots under `RUN_DIR/screenshots/`. Only with RUNTIME_CHECK=1 and a UI change |
 | fixer | `fix.md` | latest review | commits, `fix-notes.md` |
 | coordinator | `coordinate.md` | `failure-N.md` (a failed check, a refused push, a secret the scan found), spec, plan, tests | a fix on the branch, `repair-N.md` (ends with LESSON:), or `blocked.md` |
 | judge | `judge.md` | everything, plus the real diff | `judge.json`: criteria met, hallucinations, score, prompt fixes |
 
-Flow: spec -> planner -> (human gate) -> test writer -> coder -> docs -> runtime (UI change, RUNTIME_CHECK=1) -> sync the base -> PR summary -> draft PR -> review <-> fix -> PR summary again -> judge -> ready. The coordinator runs between phases when a check the factory runs fails. The checks are a refused push, the secret scan, and VERIFY_CMD after the coder's second try. The phase runs again after its repair.
+Flow: spec -> planner -> (human gate) -> test writer -> coder -> docs -> runtime (UI change, RUNTIME_CHECK=1) -> sync the base -> PR summary -> draft PR -> review <-> fix -> PR summary again -> judge -> ready -> risk-gated auto-merge (AUTO_MERGE=1) or human review. New human PR comments go to the fixer (or the coordinator for a base conflict) in a follow-up step. The coordinator runs between phases when a check the factory runs fails. The checks are a refused push, the secret scan, and VERIFY_CMD after the coder's second try. The phase runs again after its repair.
 
 With `BACKEND_REPOS`, every agent also gets the ticket's backend worktrees in its prompt. Readers read them. Writers commit there on the same branch, only in a repo that plan.md names on its `Repos:` line. The factory pushes them and opens their PRs in the `pr` phase, before the PR in REPO.
 

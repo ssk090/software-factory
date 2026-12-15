@@ -311,6 +311,12 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			if (key !== undefined && action === "dismiss") return json(res, 200, (await factory.triage(id(key), "dismissed"), { ok: true }));
 			if (key !== undefined && action === "restore") return json(res, 200, (await factory.triage(id(key), "new"), { ok: true }));
 		}
+		if (area === "auto-merge" && method === "GET") return json(res, 200, factory.autoMergeStatus());
+		if (area === "auto-merge" && method === "POST") {
+			const input = await body(req);
+			if (typeof input.enabled !== "boolean") throw new HttpFail(400, "enabled is required");
+			return json(res, 200, factory.setAutoMerge(input.enabled));
+		}
 		if (area === "gc" && method === "POST") {
 			await body(req);
 			return json(res, 200, { removed: await factory.gc() });

@@ -133,8 +133,24 @@ export type Ticket = {
 	attachedApproval?: number | null;
 	/** The approval (its time) whose note the spec writer and the planner applied. */
 	noteApplied?: number | null;
-	/** What people said on the PR after the run (read once the PR is merged or closed). */
-	human?: { at: number; state: "OPEN" | "MERGED" | "CLOSED"; comments: string[]; reworked?: boolean } | null;	/** The tracker no longer has the ticket (deleted): a run cannot go on until it is back or replaced. */
+	/** What people said on the PR after the run (read once the PR is merged or closed), with merge metadata. */
+	human?: { at: number; state: "OPEN" | "MERGED" | "CLOSED"; comments: string[]; reworked?: boolean; mergeCommit?: string | null; prUrl?: string | null; branch?: string | null; mergedAt?: number | null; changedFiles?: string[] } | null;
+	/** PR risk report from RUN_DIR/pr-summary.json plus deterministic path rules (fail safe high). */
+	risk?: { level: "low" | "medium" | "high"; reasons: string[]; undo: string[]; changedRepos: string[]; apiChanges: string[]; thirdParty: string[]; screenshots: string[]; deterministic: "low" | "medium" | "high"; modelLevel: "low" | "medium" | "high" | null; failSafe: boolean } | null;
+	/** Screenshot files found in RUN_DIR/screenshots and their uploaded PR asset URLs. */
+	screenshots?: string[];
+	screenshotUrls?: { name: string; url: string }[];
+	/** Runtime checker verdict: PASS, FAIL, not run or skipped. */
+	runtime?: { verdict: "PASS" | "FAIL" | "not run" | "skipped"; reason?: string } | null;
+	/** Gate facts recorded for risk-gated auto-merge. */
+	prePushPassed?: boolean;
+	secretScanPassed?: boolean;
+	baseSynced?: boolean;
+	/** Post-PR follow-up state: handled human comments/head, rounds and spend (idempotent). */
+	followUp?: { handled: string[]; head: string | null; rounds: number; spentUsd: number; lastAt: number; day?: string } | null;
+	/** Who merged the PR and why (factory auto-merge or a human). */
+	mergedBy?: { by: "factory" | "human"; reason: string; at: number } | null;
+	/** The tracker no longer has the ticket (deleted): a run cannot go on until it is back or replaced. */
 	gone?: boolean;
 	/** Paused: the pipeline holds at its next phase and its model requests wait. `reason`: "you" or the budget. */
 	paused: { at: number; reason: string } | null;
