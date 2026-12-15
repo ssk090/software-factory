@@ -69,6 +69,7 @@ const USAGE = `usage: ff <command>
   docs <command>             knowledge base: list, search <query>, add <file>, update <id> <file>, remove <id>, sync [dir]
 
   gc [days]                  remove worktrees of merged or closed PRs, or idle ones
+  auto-merge [on|off|status] turn risk-gated auto-merge off (or on) at once, without a restart
   doctor                     check everything a run needs
   health                     exit 0 when the factory serves (container healthcheck)
   login [KEY]                save a key in config.env (hidden input) and show the model logins
@@ -534,6 +535,17 @@ async function main() {
 		}
 		case "index":
 			return indexCommand(config, args);
+		case "auto-merge": {
+			const want = args[0] ?? "status";
+			if (want !== "status" && want !== "on" && want !== "off") fail("usage: ff auto-merge [on|off|status]");
+			if ((await server(config)) !== null) {
+				if (want === "status") return console.log(JSON.stringify(await call(config, "/api/auto-merge")));
+				const r = await call<{ enabled: boolean; method: string }>(config, "/api/auto-merge", { enabled: want === "on" });
+				return console.log(`auto-merge: ${r.enabled ? "on" : "off"} (${r.method})`);
+			}
+			if (want === "status") return console.log(`auto-merge: ${config.autoMerge ? "on" : "off"} (${config.autoMergeMethod}; AUTO_MERGE env controls a restart)`);
+			fail("auto-merge on/off needs the factory serving (ff serve)");
+		}
 		case "integrate": {
 			let into: string | undefined;
 			let label: string | undefined;

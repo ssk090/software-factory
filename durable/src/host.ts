@@ -2,7 +2,7 @@
 // everything in it (examples 06-harness, 13-recovery, 31-reload-and-restart): the ticket pipelines,
 // their agent steps, the Sentry sync and the tracker pickup. Opening it resumes all of them where the
 // last process stopped. Other clients (the CLI, the dashboard) talk to this process, never to the file.
-import { link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
@@ -26,13 +26,13 @@ import { budgetState, ticketUsage } from "./budget.ts";
 import type { Config } from "./config.ts";
 import { createContext7Extension } from "./context7.ts";
 import { addDecision, addDecisionOnce, decisionsJsonl, DecisionsDoc, filterDecisions, type DecisionFilter, type DecisionInput, type DecisionRecord } from "./decisions.ts";
-import { addEvent, type IncidentCandidate, type IncidentLink, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, type TicketAttachment, TicketDoc, TicketIndex } from "./docs.ts";
+import { addEvent, type IncidentCandidate, type IncidentLink, type Issue, SentryInbox, type StepRecord, StepDoc, type StepUsage, type Ticket, type TicketAttachment, TicketDoc, TicketIndex } from "./docs.ts";
 import { ClaimsDoc, isSharedPath, pathConflict, releaseClaims } from "./claims.ts";
 import { egressEnv, removeEgress } from "./egress.ts";
 import { containerName, dockerEnv, ensureContainer, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
-import { cellEnv, git, gitIdentity, gitOk, push, removeWorktree, repoLocked, useOriginUrl, writeGuardHooks } from "./git.ts";
+import { cellEnv, currentBranch, git, gitIdentity, gitOk, head, push, removeWorktree, repoLocked, useOriginUrl, writeGuardHooks } from "./git.ts";
 import type { GitHost } from "./github.ts";
-import { chain, family, type Lanes, modelName, parseModel, pickModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
+import { chain, family, type Lanes, modelName, parseModel, pickModel, plannedModels, roles, saveLanes, setModel, withOverrides } from "./lanes.ts";
 import { indexScope } from "./index/options.ts";
 import { incidentSummary, matchIncident } from "./incidents.ts";
 import { evaluateRules, type EventKind, type RuleContext } from "./lifecycle.ts";
@@ -47,6 +47,7 @@ import { createSentrySync, mergeSync, type SentryApi, ticketFor } from "./sentry
 import { gcWarm } from "./warm.ts";
 import { GitHubIssuesCli, SourcesTracker, githubNumber, isGithubId, localIdOf, writeLocalPrompt, type GitHubIssuesApi, type LocalPrompt } from "./sources.ts";
 import { Throttle, type ThrottleStatus, usd } from "./throttle.ts";
+
 import { TicketGone, type Tracker } from "./tracker.ts";
 import { dayKey, TriggersDoc, triggerDue, triggerPromptHash, type Trigger, type TriggerRunState } from "./triggers.ts";
 
@@ -131,7 +132,10 @@ export class Factory {
 	private feedbackTimer: ReturnType<typeof setInterval> | null = null;
 	private knowledgeTimer: ReturnType<typeof setInterval> | null = null;
 	/** When the last human-feedback sweep ran (POLL_INTERVAL between sweeps). */
-	private feedbackAt = 0;	/** Provider session id -> ticket id, for the throttle (filled as steps are looked up). */
+	private feedbackAt = 0;
+	/** Runtime AUTO_MERGE switch (ff auto-merge off turns it off at once). */
+	private autoMergeOn: boolean;
+	/** Provider session id -> ticket id, for the throttle (filled as steps are looked up). */
 	private readonly sessions = new Map<string, string>();
 
 	private constructor(harness: Harness, root: Conversation, deps: HostDeps, Pipeline: Factory["Pipeline"], lock: string | null, throttle: Throttle, wake: (ticketId?: string) => void) {
@@ -142,6 +146,7 @@ export class Factory {
 		this.Pipeline = Pipeline;
 		this.lock = lock;
 		this.throttle = throttle;
+		this.autoMergeOn = deps.config.autoMerge;
 	}
 
 	static async open(deps: HostDeps): Promise<Factory> {
@@ -166,6 +171,7 @@ export class Factory {
 		const { Pipeline, extension, wake } = createPipeline({
 			config, tracker, gitHost: deps.gitHost, lanes: deps.lanes, models, envFor, identity, log,
 			gatePollMs: deps.gatePollMs, admitPollMs: deps.admitPollMs,
+			autoMerge: () => factory?.autoMergeOn ?? config.autoMerge,
 		});
 		const registry = createRegistry();
 		registry.install(CodingTools);
@@ -794,6 +800,146 @@ export class Factory {
 		return (await this.ticket(ticketId))!;
 	}
 
+	/** Runtime switch for AUTO_MERGE: off at once without a restart. */
+	autoMergeStatus(): { enabled: boolean; method: "merge" | "squash" } {
+		return { enabled: this.autoMergeOn, method: this.deps.config.autoMergeMethod };
+	}
+
+	setAutoMerge(on: boolean): { enabled: boolean; method: "merge" | "squash" } {
+		this.autoMergeOn = on;
+		return this.autoMergeStatus();
+	}
+
+	/**
+	 * Post-PR follow-up: new human comments/reviews go to the fixer (or the coordinator for a base
+	 * conflict) with spec, plan, reviews and diff; fixes run VERIFY_CMD, commit, push (no force), and
+	 * reply on the PR. Idempotent through ticket.followUp (handled comments, head, rounds, spend).
+	 */
+	private async followUpTicket(ticket: Ticket, feedback: { state: string; comments: string[]; head: string | null; mergeable?: "MERGEABLE" | "CONFLICTING" | "UNKNOWN" }, comments: string[]): Promise<void> {
+		const { config, gitHost } = this.deps;
+		if (!config.followUp || feedback.state !== "OPEN" || ticket.pr === null || ticket.worktree === null || ticket.branch === null || ticket.run === null) return;
+		if (ticket.state !== "in_review" || ticket.paused !== null || ticket.blocked !== null) return;
+		const state = ticket.followUp ?? { handled: [], head: null, rounds: 0, spentUsd: 0, lastAt: 0 };
+		const day = new Date().toISOString().slice(0, 10);
+		const spent = (state as { day?: string }).day === day ? state.spentUsd : 0;
+		if (state.rounds >= config.followUpMaxRounds) return;
+		if (spent >= config.followUpBudgetUsd) {
+			await this.edit(ticket.id, (t) => addEvent(t, { kind: "follow-up", level: "warn", text: `Follow-up stopped: daily budget reached ($${spent.toFixed(2)} of $${config.followUpBudgetUsd})` }));
+			return;
+		}
+		const conflictKey = feedback.mergeable === "CONFLICTING" ? `conflict:${feedback.head ?? ""}` : null;
+		const fresh = comments.filter((c) => !state.handled.includes(c));
+		const needConflict = conflictKey !== null && !state.handled.includes(conflictKey);
+		if (fresh.length === 0 && !needConflict) return;
+		// A dirty worktree is never touched.
+		if ((await git(ticket.worktree, "status", "--porcelain")).stdout.trim() !== "") {
+			await this.edit(ticket.id, (t) => addEvent(t, { kind: "follow-up", level: "warn", text: "Follow-up skipped: the worktree has uncommitted changes" }));
+			return;
+		}
+		const role = needConflict ? "coordinate" : "fix";
+		const requestId = `followup:${ticket.id}:${state.rounds + 1}:${role}`;
+		let conversationId = 0;
+		let modelNameUsed = "";
+		try {
+			if (config.sandbox === "docker") {
+				const name = containerName(config, ticket.cid);
+				if (name !== null) {
+					await ensureContainer({
+						name, image: config.sandboxImage, worktree: ticket.worktree, run: ticket.run,
+						gitDir: await gitOk(config.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+						cacheVolume: config.cacheVolume, extraArgs: config.sandboxArgs,
+						index: { dir: config.indexDir, scope: indexScope(ticket.cid) },
+					});
+				}
+			}
+			const picked = await pickModel({ lanes: withOverrides(this.deps.lanes, ticket.models), models: this.deps.models, role, attempt: 1, avoidFamily: null, skip: () => null });
+			if (picked.model === null) throw new Error(`no usable model for follow-up (${role})`);
+			modelNameUsed = modelName(picked.model);
+			const model = picked.model;
+			const stepName = `followup-${state.rounds + 1}-1`;
+			const started = Date.now();
+			const headBefore = await head(ticket.worktree).catch(() => undefined);
+			await this.root.commit(async (tx) => {
+				const conv = await tx.createConversation({ ownership: { kind: "ownerless" } });
+				await configure(tx, conv.id, { model, cwd: ticket.worktree!, extensions: STEP_EXTENSIONS, tools: null, modelTools: null });
+				Object.assign(await tx.doc(StepDoc, conv.id), { ticketId: ticket.id, name: stepName, role, worktree: ticket.worktree!, run: ticket.run!, slot: ticket.slot ?? 0 });
+				const doc = (await tx.doc(TicketDoc, ticket.id, ticket.id)) as Ticket;
+				const record: StepRecord = {
+					name: stepName, role, round: state.rounds + 1, attempt: 1, model: modelNameUsed, conversationId: conv.id, taskId: ticket.taskId ?? 0,
+					status: "running", started, ended: null, error: null, pausedMs: 0, usage: null, ...(headBefore ? { headBefore } : {}),
+				};
+				doc.steps.push(record);
+				doc.updated = Date.now();
+				addEvent(doc, { kind: "follow-up", step: stepName, text: needConflict ? `Follow-up (${modelNameUsed}): base conflict goes to the coordinator` : `Follow-up (${modelNameUsed}): ${fresh.length} new human comment(s)` });
+				conversationId = conv.id;
+			}, context);
+			const built = await buildPrompt({
+				here: config.here, role, round: state.rounds + 1, cid: ticket.cid, branch: ticket.branch, base: config.base, run: ticket.run,
+				worktree: ticket.worktree, pr: ticket.pr, verifyCmd: config.verifyCmd,
+				portBase: config.cellPortStart + (ticket.slot ?? 0) * config.cellPortSpan, portSpan: config.cellPortSpan,
+				repoSkillDirs: config.repoSkillDirs, skillsPath: config.skillsPath,
+				lessons: await readLessons(config.stateDir, role), index: config.indexAuto,
+				log: () => undefined,
+			});
+			const instruction = needConflict
+				? `\n\nFollow-up: origin/${config.base} conflicts with this PR branch (${ticket.branch}). Resolve the conflict in the worktree, keep the ticket's intent, commit the merge, and reply with one short line.`
+				: `\n\nFollow-up: people commented on the open PR. Address these comments in the worktree, run the checks, commit, and reply with one short line:\n${fresh.map((c) => `- ${c}`).join("\n")}`;
+			const content = `${built.prompt}${instruction}`;
+			const handle = await this.harness.conversation(conversationId as ConversationId, context);
+			if (handle === undefined) throw new Error("the follow-up conversation is gone");
+			const submission = await handle.submit({ type: "input", content, requestId }, context);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const timeout = new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), config.agentTimeoutMs)));
+			const settled = await Promise.race([submission.wait(context), timeout]).finally(() => clearTimeout(timer));
+			if (settled === "timeout") await handle.abort(context).catch(() => undefined);
+			const ok = settled !== "timeout" && settled.status === "done";
+			const usage = sumUsage(await this.harness.snapshot(UsageDoc, conversationId as ConversationId, context).catch(() => undefined));
+			const spentNow = spent + (usage?.cost ?? 0);
+			// Verify the fix before pushing.
+			let verifyOk = true;
+			if (ok && config.verifyCmd !== "") {
+				const env = (this.deps.envFor ?? (config.sandbox === "docker" ? dockerEnv : nodeEnvWith(config.indexDir)))({
+					worktree: ticket.worktree, run: ticket.run, cell: cellEnv({ cid: ticket.cid, slot: ticket.slot ?? 0, hooksDir: join(ticket.run, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity: await gitIdentity(config.repo) }),
+					container: containerName(config, ticket.cid),
+				});
+				let pending = Promise.resolve();
+				const file = join(ticket.run, "followup-verify.log");
+				await writeFile(file, "");
+				const out = await env.exec(config.verifyCmd, {
+					cwd: ticket.worktree, timeout: Math.max(1, Math.round(config.agentTimeoutMs / 1000)),
+					onOutput: (text) => { pending = pending.then(() => appendFile(file, text)); },
+				}, context).catch(() => null);
+				await pending;
+				verifyOk = out !== null && out.ok && out.value.exitCode === 0;
+			}
+			let pushed = false;
+			let newHead: string | null = null;
+			if (ok && verifyOk) {
+				await git(ticket.worktree, "fetch", "-q", "origin", ticket.branch).catch(() => undefined);
+				const ahead = Number((await git(ticket.worktree, "rev-list", "--count", `origin/${ticket.branch}..HEAD`)).stdout.trim() || "0");
+				if (ahead > 0 && (await currentBranch(ticket.worktree)) === ticket.branch) {
+					const stat = (await gitOk(ticket.worktree, "diff", "--stat", `origin/${ticket.branch}..HEAD`)).slice(0, 1200);
+					await push(ticket.worktree, ticket.branch, { verify: false });
+					pushed = true;
+					newHead = await head(ticket.worktree);
+					await gitHost.comment(ticket.worktree, ticket.pr, redact(`Follow-up addressed the PR comment(s) in ${newHead.slice(0, 12)}:\n\n\`\`\`\n${stat}\n\`\`\``).text).catch(() => undefined);
+				}
+			}
+			const headAfter = await head(ticket.worktree).catch(() => undefined);
+			const handled = [...state.handled, ...fresh, ...(needConflict && conflictKey !== null ? [conflictKey] : [])];
+			await this.edit(ticket.id, (t) => {
+				const old = t.followUp ?? { handled: [], head: null, rounds: 0, spentUsd: 0, lastAt: 0 };
+				t.followUp = { handled: handled.slice(-50), head: newHead ?? feedback.head, rounds: old.rounds + 1, spentUsd: spentNow, lastAt: Date.now(), day };
+				const record = t.steps.find((s) => s.conversationId === conversationId);
+				if (record !== undefined) Object.assign(record, { status: ok ? "done" : "failed", ended: Date.now(), error: ok ? null : settled === "timeout" ? "timed out" : "failed", usage, ...(headAfter ? { headAfter } : {}) });
+				addEvent(t, { kind: "follow-up", level: ok && verifyOk ? "info" : "warn", text: `${needConflict ? "Coordinator" : "Fixer"} follow-up ${ok ? (verifyOk ? (pushed ? "pushed" : "left no new commit") : "failed VERIFY_CMD") : "failed"} (${modelNameUsed}, $${(usage?.cost ?? 0).toFixed(2)})` });
+			});
+			if (ok && !verifyOk) await gitHost.comment(ticket.worktree, ticket.pr, "Follow-up fix failed VERIFY_CMD; this PR needs a human.").catch(() => undefined);
+		} catch (error) {
+			await this.edit(ticket.id, (t) => addEvent(t, { kind: "follow-up", level: "warn", text: `Follow-up failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300) }));
+		}
+	}
+
 	/**
 	 * Read the PR's review and comment bodies once it is merged or closed, and turn what people said
 	 * into lessons for the agents that change code. One sweep per POLL_INTERVAL; an open PR waits.
@@ -831,6 +977,7 @@ export class Factory {
 					await addDecision(tx, { ticket: ticket.id, run: ticket.run, step: null, phase: "report", actor: "you", kind: "rule", decision: "human-rework", summary: `A person changed the branch after the factory (${ticket.cid})`, evidence: { pr: ticket.pr, commit: feedback.head ?? null } });
 				}, context);
 			}
+			if (feedback.state === "OPEN") await this.followUpTicket(ticket, feedback, comments);
 			for (const comment of comments) await learn(config.stateDir, `Human review: ${comment}`, ticket.cid);
 			if (feedback.state === "MERGED" || feedback.state === "CLOSED") {
 				const current = await this.ticket(ticket.id);
@@ -1563,6 +1710,10 @@ export class Factory {
 			await this.removeTicketTrees(ticket.worktree);
 			let why = pr === "MERGED" || pr === "CLOSED" ? `PR ${pr.toLowerCase()}` : `idle more than ${days} days`;
 			if (pr === "MERGED" && (await git(this.deps.config.repo, "branch", "-q", "-D", ticket.branch)).code === 0) why += ", local branch deleted";
+			if ((pr === "MERGED" || pr === "CLOSED") && this.deps.gitHost.deleteAssets !== undefined) {
+				const m = /\/pull\/(\d+)/.exec(ticket.pr ?? "");
+				if (m !== null) await this.deps.gitHost.deleteAssets(this.deps.config.repo, `factory-assets/${m[1]}`).catch(() => undefined);
+			}
 			const name = containerName(this.deps.config, ticket.cid);
 			if (name !== null) await removeContainer(name);
 			await removeEgress(this.deps.config, ticket.cid);

@@ -70,6 +70,13 @@ export type Config = {
 	readonly statuses: Statuses;
 	readonly specGate: boolean;
 	readonly maxReviewRounds: number;
+	/** AUTO_MERGE=1: merge low-risk factory PRs once every gate passes (default off). */
+	readonly autoMerge: boolean;
+	readonly autoMergeMethod: "merge" | "squash";
+	/** Follow-up loop on open factory PRs (human comments/reviews). */
+	readonly followUp: boolean;
+	readonly followUpMaxRounds: number;
+	readonly followUpBudgetUsd: number;
 	/** A judge score below this keeps the PR a draft (JUDGE_MIN_SCORE, 0: no score gate). */
 	readonly judgeMinScore: number;
 	readonly maxParallel: number;
@@ -277,6 +284,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		},
 		specGate: flag(env.SPEC_GATE, true),
 		maxReviewRounds: Math.max(1, num(env.MAX_REVIEW_ROUNDS, 2, "MAX_REVIEW_ROUNDS")),
+		autoMerge: flag(env.AUTO_MERGE, false),
+		autoMergeMethod: (() => {
+			const method = (env.AUTO_MERGE_METHOD ?? "merge").trim().toLowerCase();
+			if (method !== "merge" && method !== "squash") throw new Error(`AUTO_MERGE_METHOD must be merge or squash, got ${method}`);
+			return method as "merge" | "squash";
+		})(),
+		followUp: flag(env.FOLLOW_UP, true),
+		followUpMaxRounds: Math.max(0, Math.floor(num(env.FOLLOW_UP_MAX_ROUNDS, 2, "FOLLOW_UP_MAX_ROUNDS"))),
+		followUpBudgetUsd: num(env.FOLLOW_UP_BUDGET_USD, 1, "FOLLOW_UP_BUDGET_USD"),
 		judgeMinScore: num(env.JUDGE_MIN_SCORE, 3, "JUDGE_MIN_SCORE"),
 		maxParallel: Math.max(1, num(env.MAX_PARALLEL, 1, "MAX_PARALLEL")),
 		retro: flag(env.RETRO, false),

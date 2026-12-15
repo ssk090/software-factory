@@ -13,7 +13,7 @@
 // the PR is looked up before it is created, and comments are memoized before they are posted (a
 // crash in between loses a comment rather than posting it twice).
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord";
 import type { Models } from "@earendil-works/pi-ai";
@@ -54,6 +54,7 @@ import { ownsPath, parseTaskGraph, shouldDecompose, validateTaskGraph } from "./
 import { handoffFile, handoffSummary, type Handoff, type HandoffRole, validateHandoff, validateHandoffValue } from "./handoffs.ts";
 import { formatUnneeded, keptOnPurpose, notInPlan, unneededFiles } from "./scope.ts";
 import { formatFindings, redact, scanBranch } from "./secrets.ts";
+import { askingForChanges, resolveRisk, screenshotSection, withScreenshotSection, type RiskReport } from "./pr.ts";
 import type { GitHost, InlineComment } from "./github.ts";
 import { askJev, describe, startIndex } from "./jev.ts";
 import { chain, family, type Lanes, modelName, parseModel, pickModel, plannedModels, withOverrides } from "./lanes.ts";
@@ -78,6 +79,8 @@ export type PipelineDeps = {
 	readonly gatePollMs?: number;
 	/** How often a queued ticket checks for a free slot (ms). */
 	readonly admitPollMs?: number;
+	/** Runtime override for AUTO_MERGE (ff auto-merge off turns it off without a restart). */
+	readonly autoMerge?: () => boolean;
 };
 
 export type PipelineInput = {
@@ -470,7 +473,37 @@ export function createPipeline(deps: PipelineDeps) {
 		} catch (error) {
 			throw new Repairable("push", verified ? `git push was refused by the remote (${config.prePush ? "the pre-push hook passed in the sandbox" : "the pre-push hook is off, PRE_PUSH=0"})` : "git push was refused (the repo's pre-push hooks, or the remote)", message(error));
 		}
+		return { hookPassed: config.prePush };
 	};
+	/** Files changed on the ticket branch vs the base branch. */
+	const changedFiles = async (worktree: string): Promise<string[]> =>
+		(await gitOk(worktree, "diff", "--name-only", `origin/${config.base}...HEAD`)).split("\n").map((f) => f.trim()).filter((f) => f !== "");
+	/** The risk report: deterministic path rules plus RUN_DIR/pr-summary.json (missing/invalid fails safe high). */
+	const riskOf = async (ticket: Ticket): Promise<RiskReport> => {
+		const summaryText = await readText(join(ticket.run!, "pr-summary.json")).catch(() => "");
+		return resolveRisk({ files: await changedFiles(ticket.worktree!), summaryText });
+	};
+	const riskSection = (risk: RiskReport): string => {
+		const lines = ["", "## Risk", "", `Level: ${risk.level}`, ""];
+		for (const r of risk.reasons.slice(0, 8)) lines.push(`- ${r}`);
+		for (const u of risk.undo.slice(0, 4)) lines.push(`- If this is wrong: ${u}`);
+		if (risk.apiChanges.length > 0) lines.push(`- API changes: ${risk.apiChanges.join("; ")}`);
+		if (risk.thirdParty.length > 0) lines.push(`- Third-party impact: ${risk.thirdParty.join("; ")}`);
+		lines.push("");
+		return lines.join("\n");
+	};
+	const withRiskSection = (body: string, risk: RiskReport): string => {
+		if (/^##\s+Risk\b/m.test(body)) return body;
+		return `${body.trimEnd()}\n${riskSection(risk)}`;
+	};
+	const screenshotMissing = (ticket: Ticket): string | null => {
+		if (ticket.runtime?.verdict === "PASS") return "Screenshots: missing (the runtime check passed without saving any screenshot). A missing screenshot is not a pass.";
+		if (ticket.runtime?.verdict === "FAIL") return "Screenshots: not run (the runtime check failed). A missing screenshot is not a pass.";
+		if (ticket.runtime?.verdict === "not run") return "Screenshots: not run (the runtime check ran no check). A missing screenshot is not a pass.";
+		return "Screenshots: not run (the browser check did not run). A missing screenshot is not a pass.";
+	};
+	const prBodyWithScreenshots = (ticket: Ticket, body: string): string =>
+		withScreenshotSection(body, screenshotSection(ticket.screenshotUrls ?? [], (ticket.screenshotUrls ?? []).length > 0 ? null : screenshotMissing(ticket)));
 
 	/**
 	 * Post a review on the PR: the review file as its body and the reviewer's inline comments at their
@@ -496,6 +529,13 @@ export function createPipeline(deps: PipelineDeps) {
 	};
 
 	/** A comment on the ticket, at most once per key (memo first: a crash loses it, never doubles it). */
+	/** One comment on the PR (memoized like the tracker comments, so a retry does not post it twice). */
+	const prCommentOnce = async (runtime: R, context: Context, ticket: Ticket, key: string, text: string) => {
+		if (ticket.pr === null) return;
+		if ((await runtime.memo<boolean>(`pr-comment:${key}`, context)) !== undefined) return;
+		await runtime.memo(`pr-comment:${key}`, true, context);
+		await gitHost.comment(ticket.worktree!, ticket.pr, await scrub(runtime, context, ticket, "a PR comment", text)).catch(() => undefined);
+	};
 	const commentOnce = async (runtime: R, context: Context, ticket: Ticket, key: string, text: string, always = false) => {
 		if (!(always || config.trackerComments)) return;
 		if ((await runtime.memo<boolean>(`comment:${key}`, context)) !== undefined) return;
@@ -1898,6 +1938,7 @@ export function createPipeline(deps: PipelineDeps) {
 						: null;
 			if (why !== null) {
 				await advance(task, runtime, context, { phase: "sync-base", step: null }, (t) => {
+					t.runtime = { verdict: "skipped", reason: why };
 					if (config.runtimeCheck) addEvent(t, { kind: "runtime", text: `Browser check skipped: ${why}` });
 				});
 				return;
@@ -1908,8 +1949,13 @@ export function createPipeline(deps: PipelineDeps) {
 			const check = await readText(join(after.run!, "runtime.md"));
 			if (check.trim() === "") throw new Blocked("runtime checker wrote no runtime.md");
 			const verdict = /^VERDICT: FAIL$/m.test(check) ? "FAIL" : /^VERDICT: PASS$/m.test(check) ? "PASS" : "not run";
+			// Named screenshots saved under RUN_DIR/screenshots: these are uploaded after the PR opens.
+			const shots = (await readdir(join(after.run!, "screenshots")).catch(() => [] as string[]))
+				.filter((f) => /\.(?:png|jpe?g|webp|gif)$/i.test(f)).sort();
 			await advance(task, runtime, context, { phase: "sync-base", step: null }, (t) => {
-				addEvent(t, { kind: "runtime", level: verdict === "FAIL" ? "warn" : "info", text: `Browser check: ${verdict} (runtime.md)` });
+				t.runtime = { verdict };
+				t.screenshots = shots;
+				addEvent(t, { kind: "runtime", level: verdict === "FAIL" ? "warn" : "info", text: `Browser check: ${verdict} (runtime.md${shots.length > 0 ? `, ${shots.length} screenshot(s)` : ""})` });
 			});
 		},
 		"sync-base": async (task, runtime, context) => {
@@ -1932,6 +1978,7 @@ export function createPipeline(deps: PipelineDeps) {
 			if (!ok && !task.state.checkpoint.baselineRed) throw new Repairable("verify", "VERIFY_CMD fails after the base merge (verify-sync.log)", `$ ${await verifyCommand()}\n${tail}`);
 			const syncedBaseSha = (await git(ticket.worktree!, "rev-parse", `refs/remotes/origin/${config.base}`)).stdout.trim();
 			await advance(task, runtime, context, { phase: "pr-summary", step: null }, (t) => {
+				t.baseSynced = true;
 				if (syncedBaseSha !== "") t.checkedBaseSha = syncedBaseSha;
 				addEvent(t, { kind: "git", text: moved ? `Merged origin/${config.base} into ${t.branch}` : `The base did not move: origin/${config.base} is already in ${t.branch}` });
 				if (config.verifyCmd) {
@@ -1947,18 +1994,24 @@ export function createPipeline(deps: PipelineDeps) {
 			if (!(await readText(join(ticket.run!, "pr-title.txt"))).trim() || !(await readText(join(ticket.run!, "pr-body.md"))).trim()) {
 				throw new Blocked("PR summary writer wrote no title or body");
 			}
-			await advance(task, runtime, context, { phase: "pr", step: null });
+			const risk = await riskOf(ticket);
+			const body = withRiskSection(await readText(join(ticket.run!, "pr-body.md")), risk);
+			await writeFile(join(ticket.run!, "pr-body.md"), body);
+			await advance(task, runtime, context, { phase: "pr", step: null }, (t) => {
+				t.risk = risk;
+				addEvent(t, { kind: "pr", level: risk.level === "high" ? "warn" : "info", text: `Risk: ${risk.level}${risk.failSafe ? " (fail safe high)" : ""}${risk.reasons.length > 0 ? `: ${risk.reasons.slice(0, 3).join("; ")}` : ""}`.slice(0, 400) });
+			});
 		},
 		pr: async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
 			// The backend PRs go first: the frontend PR links them.
 			const backendPrs = await pushBackends(ticket, runtime, context);
-			await pushSafely(ticket, runtime, context);
+			const pushed = await pushSafely(ticket, runtime, context);
 			let pr = ticket.pr ?? (await gitHost.prFor(ticket.worktree!, ticket.branch!));
 			let assigned = "";
+			const title = await scrub(runtime, context, ticket, "the PR title", (await readText(join(ticket.run!, "pr-title.txt"))).trim());
 			if (pr !== null) await linkBackendPrs(runtime, context, ticket, pr, ticket.backendPrs ?? [], backendPrs);
 			if (pr === null) {
-				const title = await scrub(runtime, context, ticket, "the PR title", (await readText(join(ticket.run!, "pr-title.txt"))).trim());
 				const body = await scrub(runtime, context, ticket, "the PR body", withBackendPrs(await readText(join(ticket.run!, "pr-body.md")), backendPrs));
 				pr = await gitHost.createDraft(ticket.worktree!, config.base, ticket.branch!, title, body);
 				if (config.prLabel) await gitHost.addLabel(ticket.worktree!, pr, config.prLabel).catch((e) => log(ticket, `label: ${e instanceof Error ? e.message : e}`));
@@ -1972,6 +2025,21 @@ export function createPipeline(deps: PipelineDeps) {
 					log(ticket, assigned);
 				}
 			}
+			// Upload named screenshots to the PR's assets branch (never the PR branch), redacting names.
+			const urls = [...(ticket.screenshotUrls ?? [])];
+			for (const name of ticket.screenshots ?? []) {
+				if (urls.some((u) => u.name === name)) continue;
+				if (gitHost.uploadImage === undefined) break;
+				const content = await readFile(join(ticket.run!, "screenshots", name)).catch(() => null);
+				if (content === null) continue;
+				const url = await gitHost.uploadImage(ticket.worktree!, pr, name, content.toString("base64"), config.base).catch(() => null);
+				if (url !== null) urls.push({ name: redact(name).text, url });
+			}
+			if (title) {
+				const body = withBackendPrs(await readText(join(ticket.run!, "pr-body.md")), backendPrs);
+				const withShots = prBodyWithScreenshots({ ...ticket, screenshotUrls: urls }, body);
+				await gitHost.edit(ticket.worktree!, pr, title, await scrub(runtime, context, ticket, "the PR body", withShots)).catch((e) => log(ticket, `PR edit: ${e instanceof Error ? e.message : e}`));
+			}
 			log(ticket, `PR ${pr}`);
 			// The PR is up: the ticket waits on engineers from here (review and judge only add to the PR).
 			await setStatus(runtime, context, ticket, config.statuses.inReview);
@@ -1979,6 +2047,9 @@ export function createPipeline(deps: PipelineDeps) {
 				addEvent(t, { kind: "pr", text: `${t.pr === null ? "Draft PR opened" : "PR"}: ${pr} (branch ${t.branch} pushed)` });
 				if (assigned) addEvent(t, { kind: "pr", text: assigned, ...(assigned.startsWith("Could not") ? { level: "warn" as const } : {}) });
 				t.pr = pr;
+				t.screenshotUrls = urls;
+				t.prePushPassed = pushed.hookPassed;
+				t.secretScanPassed = true;
 			}, { key: `pr:${ticket.id}:${pr}`, input: () => ({ step: null, actor: "factory", kind: "merge", decision: "opened", summary: `Draft PR ${pr} opened on ${ticket.branch}`, evidence: { pr } }) });
 		},
 			review: async (task, runtime, context) => {
@@ -2045,10 +2116,12 @@ export function createPipeline(deps: PipelineDeps) {
 			// Its own phase: a refused push goes to the coordinator, and only the push runs again.
 			const ticket = await ticketOf(task, runtime, context);
 			const backendPrs = await pushBackends(ticket, runtime, context);
-			await pushSafely(ticket, runtime, context);
+			const pushed = await pushSafely(ticket, runtime, context);
 			// A fix that first touched a backend repo: the frontend PR links its new PR too.
 			if (ticket.pr) await linkBackendPrs(runtime, context, ticket, ticket.pr, ticket.backendPrs ?? [], backendPrs);
 			await advance(task, runtime, context, { phase: "review", round: task.state.checkpoint.round + 1, step: null }, (t) => {
+				t.prePushPassed = pushed.hookPassed;
+				t.secretScanPassed = true;
 				addEvent(t, { kind: "git", text: `Fixes pushed to ${ticket.branch}` });
 			});
 		},
@@ -2057,13 +2130,16 @@ export function createPipeline(deps: PipelineDeps) {
 			if (!(await runAgent(task, runtime, context, "pr-summary", 2))) return;
 			const ticket = await ticketOf(task, runtime, context);
 			await readOnly(ticket, task.state.checkpoint.stepHead, "PR summary writer");
+			const risk = await riskOf(ticket);
 			const title = (await readText(join(ticket.run!, "pr-title.txt"))).trim();
-			const body = withBackendPrs(await readText(join(ticket.run!, "pr-body.md")), ticket.backendPrs ?? []);
+			const body = withRiskSection(withBackendPrs(await readText(join(ticket.run!, "pr-body.md")), ticket.backendPrs ?? []), risk);
 			if (title && body.trim()) {
-				const [t, b] = [await scrub(runtime, context, ticket, "the PR title", title), await scrub(runtime, context, ticket, "the PR body", body)];
+				const [t, b] = [await scrub(runtime, context, ticket, "the PR title", title), await scrub(runtime, context, ticket, "the PR body", prBodyWithScreenshots(ticket, body))];
 				await gitHost.edit(ticket.worktree!, ticket.pr!, t, b).catch((e) => log(ticket, `PR edit: ${e instanceof Error ? e.message : e}`));
 			}
-			await advance(task, runtime, context, { phase: "judge", step: null });
+			await advance(task, runtime, context, { phase: "judge", step: null }, (t) => {
+				t.risk = risk;
+			});
 		},
 		judge: async (task, runtime, context) => {
 			// Best effort: a failed judge is logged and the ticket carries on.
@@ -2123,6 +2199,47 @@ export function createPipeline(deps: PipelineDeps) {
 			const pass = why === "";
 			const graded = judged ? ` Judge score: ${judged.score}/5.` : "";
 			if (pass) await gitHost.ready(ticket.worktree!, ticket.pr!).catch(() => undefined);
+			let mergedFiles: string[] = [];
+			let mergeNote = "";
+			let mergedSha: string | null = null;
+			let refusal = "";
+			const autoOn = deps.autoMerge?.() ?? config.autoMerge;
+			if (pass && autoOn && ticket.pr !== null) {
+				const reasons: string[] = [];
+				if ((ticket.risk?.level ?? "high") !== "low") reasons.push(`risk is ${ticket.risk?.level ?? "missing"} (only low risk auto-merges)`);
+				if ((ticket.reviews.at(-1)?.verdict ?? "FIX") !== "PASS") reasons.push("AI review did not pass");
+				if (ticket.judge === null || ticket.judge.score < config.judgeMinScore) reasons.push(`judge score ${ticket.judge?.score ?? "missing"} is below JUDGE_MIN_SCORE=${config.judgeMinScore}`);
+				const lastVerify = ticket.verify.at(-1);
+				if (config.verifyCmd && (lastVerify === undefined || !lastVerify.ok)) reasons.push("VERIFY_CMD did not pass");
+				if (ticket.prePushPassed !== true) reasons.push("pre-push hook did not pass");
+				if (ticket.secretScanPassed !== true) reasons.push("secret scan did not pass");
+				if (ticket.baseSynced !== true) reasons.push("base branch was not synced");
+				if (ticket.human?.state === "OPEN" && askingForChanges(ticket.human.comments)) reasons.push("a human comment asks for changes");
+				const checks = await gitHost.checks?.(ticket.worktree!, ticket.pr).catch(() => []);
+				const badChecks = (checks ?? []).filter((c) => c.bucket !== "pass" && c.bucket !== "skipping");
+				if (badChecks.length > 0) reasons.push(`CI checks not green: ${badChecks.map((c) => `${c.name} (${c.bucket})`).join(", ")}`);
+				if (reasons.length > 0) {
+					refusal = reasons.join("; ");
+					mergeNote = `Auto-merge refused: ${refusal}`;
+					await prCommentOnce(runtime, context, ticket, "auto-merge", `Auto-merge refused: ${refusal}. This PR needs a human reviewer.`);
+					log(ticket, mergeNote);
+				} else {
+					const result: { merged: boolean; sha?: string; message?: string } = await gitHost.merge(ticket.worktree!, ticket.pr, config.autoMergeMethod).catch((e: unknown) => ({ merged: false, message: message(e) }));
+					if (result.merged) {
+						mergedSha = result.sha ?? null;
+						mergedFiles = await changedFiles(ticket.worktree!).catch(() => []);
+						const allowed = `low risk, review PASS, judge ${ticket.judge?.score ?? "?"}/5, VERIFY_CMD passed, pre-push passed, secret scan clean, base synced, CI green, no blocking human comment`;
+						mergeNote = `Auto-merged by the factory (${config.autoMergeMethod}): ${allowed}`;
+						await prCommentOnce(runtime, context, ticket, "auto-merge", `Merged automatically by the factory: ${allowed}.`);
+						log(ticket, mergeNote);
+					} else {
+						refusal = result.message ?? "merge was refused";
+						mergeNote = `Auto-merge refused by GitHub: ${refusal}`;
+						await prCommentOnce(runtime, context, ticket, "auto-merge", `Auto-merge refused by GitHub: ${refusal}. This PR needs a human.`);
+						log(ticket, mergeNote);
+					}
+				}
+			}
 			await commentOnce(runtime, context, ticket, "report", pass
 				? `PR ready for human review: ${ticket.pr}\nAI review passed (no P1/P2).${graded}`
 				: `PR (draft): ${ticket.pr}\n${why} Needs a human. See PR comments.${graded}`);
@@ -2131,6 +2248,13 @@ export function createPipeline(deps: PipelineDeps) {
 				t.state = "in_review";
 				t.phase = "report";
 				if (!pass) addEvent(t, { kind: "review", level: "warn", text: `PR stays a draft: ${why}` });
+				if (mergeNote !== "") addEvent(t, { kind: "pr", level: mergedSha ? "info" : "warn", text: mergeNote.slice(0, 500) });
+				if (mergedSha !== null) {
+					t.human = { at: Date.now(), state: "MERGED", comments: [], mergeCommit: mergedSha, prUrl: ticket.pr, branch: ticket.branch, mergedAt: Date.now(), changedFiles: mergedFiles };
+					t.mergedBy = { by: "factory", reason: mergeNote, at: Date.now() };
+				} else if (refusal !== "") {
+					t.mergedBy = null;
+				}
 			});
 		},
 	};

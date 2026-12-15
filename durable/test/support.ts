@@ -118,8 +118,10 @@ export class FakeGitHost implements GitHost {
 		this.log.push(`create ${base} ${branch} ${title}${repo ? ` repo=${repo}` : ""}`);
 		return url;
 	}
-	async edit(_w: string, pr: string, title: string) {
+	readonly editedBodies = new Map<string, string>();
+	async edit(_w: string, pr: string, title: string, body: string) {
 		this.log.push(`edit ${pr} ${title}`);
+		this.editedBodies.set(pr, body);
 	}
 	async addLabel(_w: string, pr: string, label: string) {
 		this.log.push(`label ${pr} ${label}`);
@@ -130,7 +132,9 @@ export class FakeGitHost implements GitHost {
 		if (this.assignFails) throw new Error(`could not assign ${logins.join(",")}`);
 		this.log.push(`assign ${pr} ${logins.join(",")}`);
 	}
+	readonly prComments: { pr: string; body: string }[] = [];
 	async comment(_w: string, pr: string, body: string) {
+		this.prComments.push({ pr, body });
 		this.log.push(`comment ${pr} ${body.split("\n").at(-2) ?? ""}`.trim());
 	}
 	async review(_w: string, pr: string, _commit: string, _body: string, comments: readonly { path: string; line: number }[]) {
@@ -148,16 +152,38 @@ export class FakeGitHost implements GitHost {
 	async listOpen(_cwd: string, options: { label?: string; includeDrafts?: boolean } = {}) {
 		this.openLog.push(options);
 		return this.openPrs.filter((pr) => options.includeDrafts === true || !pr.draft);
+
 	}
-	/** PR feedback per URL, and the calls to feedback(). */
-	readonly prFeedback = new Map<string, { state: "MERGED" | "CLOSED" | "OPEN"; comments: string[]; head?: string; mergeCommit?: string }>();
-	/** PR states by branch or URL for `state()` (gc/retro). */
+	/** Merges requested through merge(); set to false to simulate a refused merge. */
+	mergeAllowed = true;
+	readonly mergeLog: string[] = [];
+	async merge(_worktree: string, pr: string, method: string) {
+		this.mergeLog.push(`${pr} ${method}`);
+		if (!this.mergeAllowed) return { merged: false, message: "branch protection requires a review" };
+		return { merged: true, sha: "merge-sha" };
+	}
+	checkStates: { name: string; bucket: "pass" | "fail" | "pending" | "skipping" }[] = [];
+	async checks() {
+		return this.checkStates;
+	}
+	readonly uploaded: { pr: string; name: string; url: string }[] = [];
+	async uploadImage(_worktree: string, pr: string, name: string) {
+		const url = `https://assets.test/${this.uploaded.length + 1}/${name}`;
+		this.uploaded.push({ pr, name, url });
+		return url;
+	}
+	readonly deletedAssets: string[] = [];
+	async deleteAssets(_worktree: string, branch: string) {
+		this.deletedAssets.push(branch);
+	}
 	readonly states = new Map<string, "MERGED" | "CLOSED" | "OPEN">();
+	/** PR feedback per URL, and the calls to feedback(). */
+	readonly prFeedback = new Map<string, { state: "MERGED" | "CLOSED" | "OPEN"; comments: string[]; head?: string; mergeCommit?: string; mergeable?: "MERGEABLE" | "CONFLICTING" | "UNKNOWN" }>();
 	readonly feedbackLog: string[] = [];
 	async feedback(_w: string, pr: string) {
 		this.feedbackLog.push(pr);
 		const found = this.prFeedback.get(pr);
-		return found === undefined ? null : { ...found, head: found.head ?? null, mergeCommit: found.mergeCommit ?? null };
+		return found === undefined ? null : { ...found, head: found.head ?? null, mergeCommit: found.mergeCommit ?? null, mergeable: found.mergeable ?? "MERGEABLE" };
 	}
 }
 
@@ -199,6 +225,12 @@ export type Behaviour = {
 	docsBash?: string;
 	/** Extra bash for the PR summary writer before it answers (e.g. an uncommitted change in the worktree). */
 	summaryBash?: string;
+	/** Content of RUN_DIR/pr-summary.json written by the PR summary writer. */
+	summaryJson?: string;
+	/** Runtime checker saves RUN_DIR/screenshots/home.png and writes VERDICT: FAIL. */
+	runtimeFail?: boolean;
+	/** Runtime checker saves a named screenshot under RUN_DIR/screenshots. */
+	screenshots?: boolean;
 	/** The plan.md TEST_CMD line (the command that proves the tests are red). */
 	testCmd?: string;
 	/** The test writer leaves its test uncommitted: this bash replaces its commit. */
@@ -394,8 +426,14 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			? bash(`${behaviour.docsBash}; ${sidecar("docs")}printf 'No docs change needed\\n' > ${run}/docs.md`)
 			: acted && needsSidecar("docs") ? write(`${run}/docs-report.json`, reportFor("docs"))
 			: write(`${run}/docs.md`, "No docs change needed\n");
-		if (prompt.includes("# Agent: runtime checker")) return write(`${run}/runtime.md`, "Checked the form in the browser.\nVERDICT: PASS\n");
-		if (prompt.includes("# Agent: PR summary")) return bash(`${behaviour.summaryBash ? `${behaviour.summaryBash}; ` : ""}echo "title ${round}" > ${run}/pr-title.txt && echo body > ${run}/pr-body.md`);
+		if (prompt.includes("# Agent: runtime checker")) {
+			const shots = behaviour.screenshots ? `mkdir -p ${run}/screenshots && printf png > ${run}/screenshots/home.png && ` : "";
+			return bash(`${shots}printf '%b' ${JSON.stringify(`Checked the form in the browser.\nVERDICT: ${behaviour.runtimeFail ? "FAIL" : "PASS"}\n`)} > ${run}/runtime.md`);
+		}
+		if (prompt.includes("# Agent: PR summary")) {
+			const extra = behaviour.summaryJson !== undefined ? ` && printf '%s' ${JSON.stringify(behaviour.summaryJson)} > ${run}/pr-summary.json` : "";
+			return bash(`${behaviour.summaryBash ? `${behaviour.summaryBash}; ` : ""}echo "title ${round}" > ${run}/pr-title.txt && echo body > ${run}/pr-body.md${extra}`);
+		}
 		if (prompt.includes("# Agent: code reviewer")) {
 			const lens = /Parallel review lens: ([a-z0-9_-]+)/.exec(prompt)?.[1];
 			if (lens !== undefined) {
