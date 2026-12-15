@@ -11,6 +11,7 @@ Input in RUN_DIR (see the Context line): ticket.md, comments.md, spec.md.
 Do this:
 1. Read spec.md and the code it touches. Find existing helpers, patterns and test setups to reuse.
 2. Write RUN_DIR/plan.md:
+   - Cite every team-document source (from `ff docs search`, as `path/to/doc.md#Heading`) that a business rule or test relies on, next to the criterion it affects.
    - For each acceptance criterion (AC-1, AC-2, ...): the test that will prove it (file, test name, kind: unit / integration / e2e) and the code to change.
    - Files to change, in order. Follow spec.md's "Where the change goes": name every repo from that section in the plan, and do not add a repo the spec ruled out.
    - One line `Repos: <repo> (<what changes>), ...` that names every repository the work changes, including REPO and each backend repo from spec.md. Only a repo on this line gets changed.

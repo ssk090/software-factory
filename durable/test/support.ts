@@ -165,6 +165,8 @@ export type Behaviour = {
 	coder?: string;
 	/** Seconds the coder's bash sleeps (to stop the factory mid-step). */
 	coderSleep?: number;
+	/** Called with every request the spec writer's conversation makes. */
+	onSpec?: (messages: readonly Message[]) => void;
 	/** Called with every request the coder's conversation makes. */
 	onCoder?: (messages: readonly Message[]) => void;
 	/** Called when the coder hears that its tool call was interrupted. */
@@ -199,8 +201,6 @@ export type Behaviour = {
 	judgeRaw?: string;
 	/** Call the docs_search tool before the role's normal action (spec writer unless role is set). */
 	docsSearch?: { query: string; library?: string; language?: string; version?: string; role?: "spec" | "plan" | "test" | "code" | "docs" | "review" | "fix"; times?: number };
-	/** Called with every request the spec writer's conversation makes. */
-	onSpec?: (messages: readonly Message[]) => void;
 	/** Write a broken sidecar report for this role (after the factory's retry it writes a valid one). */
 	badHandoff?: "spec" | "plan" | "test" | "code" | "docs" | "review" | "fix";
 	/** Keep the broken sidecar after the retry, so the ticket blocks with the field names. */

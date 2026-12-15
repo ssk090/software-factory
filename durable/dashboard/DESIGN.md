@@ -107,6 +107,7 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.banner` | Alert (warning) | the budget is spent; above everything on the page |
 | `.notice` | Alert (warning), inline | the ticket is paused, why, and what happens next |
 | `.chip.sm` | Badge, small | inside dense rows (steps, log levels) |
+| `#tab-settings` knowledge form | Card + Input + Textarea + Button | the Knowledge base block under the model lanes: id, title, Markdown/text file or pasted content, Import (add or update) and Remove per document; calls `GET/POST /api/knowledge` |
 
 ### Status vocabulary
 | Ticket state | Badge | Text |

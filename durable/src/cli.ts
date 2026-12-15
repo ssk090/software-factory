@@ -14,6 +14,8 @@ import { GitHubCli } from "./github.ts";
 import { context7Doctor } from "./context7.ts";
 import { egressDoctor } from "./egress.ts";
 import { Factory, type HostDeps, type Scoreboard } from "./host.ts";
+import { knowledgeCommand, knowledgeDoctor, listDocuments } from "./knowledge.ts";
+import { mcpDoctor } from "./mcp.ts";
 import { requestJson } from "./http.ts";
 import { writeIndexCatalog } from "./index/catalog.ts";
 import { indexCommand } from "./index/cli.ts";
@@ -47,6 +49,7 @@ const USAGE = `usage: ff <command>
   fix <sentry issue id>      make a ticket from a Sentry issue and plan its spec
   sprint                     your tasks in the current ClickUp sprint
   index <command>            the codebase index: build, update, status, repos, search, map, bench, clean (--all / --repo NAME for the catalog)
+  docs <command>             knowledge base: list, search <query>, add <file>, update <id> <file>, remove <id>, sync [dir]
   gc [days]                  remove worktrees of merged or closed PRs, or idle ones
   doctor                     check everything a run needs
   health                     exit 0 when the factory serves (container healthcheck)
@@ -315,6 +318,9 @@ async function doctor(config: Config) {
 		const graph = await run(config.graphCommand, ["-v"]);
 		graph.code === 0 ? ok(`code-review-graph ${config.graphCommand}`) : warn(`GRAPH_CONTEXT=1 but ${config.graphCommand} did not answer (the hybrid index still works)`);
 	} else warn("GRAPH_CONTEXT=0: the spec gets hybrid-index context only, no code-review-graph MCP leads");
+	const kb = knowledgeDoctor(config, (await listDocuments(config.indexDir)).length);
+	kb.ok ? ok(kb.text) : warn(kb.text);
+	for (const line of mcpDoctor(config)) line.ok ? ok(line.text) : warn(line.text);
 	const docs = context7Doctor(config);
 	docs.ok ? ok(docs.text) : warn(docs.text);
 	const file = process.env.FACTORY_CONFIG || join(config.here, "config.env");
@@ -434,6 +440,12 @@ async function main() {
 		}
 		case "index":
 			return indexCommand(config, args);
+		case "docs":
+			try {
+				return await knowledgeCommand(config, args);
+			} catch (error) {
+				fail(error instanceof Error ? error.message : String(error));
+			}
 		case "gc": {
 			if ((await server(config)) !== null) {
 				const r = await call<{ removed: string[] }>(config, "/api/gc", {});

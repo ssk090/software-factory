@@ -34,6 +34,8 @@ import { backendCache, type BackendPr, backendsDir, backendTree, commitsAhead, p
 import type { Config } from "./config.ts";
 import { writeTicketContext } from "./context.ts";
 import { createContext7Extension } from "./context7.ts";
+import { hasKnowledge } from "./knowledge.ts";
+import { fetchMcpContext } from "./mcp.ts";
 import { addEvent, type JudgeReport, type Revision, StepDoc, type StepRecord, type StepUsage, type Ticket, TicketDoc, type TicketEvent, TicketIndex } from "./docs.ts";
 import { egressEnv, prepareEgress, removeEgress } from "./egress.ts";
 import { containerName, type EnvFactory, ensureContainer, removeContainer } from "./env.ts";
@@ -648,6 +650,8 @@ export function createPipeline(deps: PipelineDeps) {
 			portSpan: config.cellPortSpan, repoSkillDirs: config.repoSkillDirs, skillsPath: config.skillsPath,
 			lessons: await readLessons(config.stateDir, step.role),
 			index: config.indexAuto,
+			knowledge: await hasKnowledge(config.indexDir),
+			mcp: config.mcp.enabled && config.mcp.servers.length > 0,
 			backends: await backendsOf(ticket),
 			backendBase: config.backendBase,
 			repos: config.repos,
@@ -1211,6 +1215,21 @@ export function createPipeline(deps: PipelineDeps) {
 		},
 		spec: async (task, runtime, context) => {
 			const before = await ticketOf(task, runtime, context);
+			if (config.mcp.enabled && config.mcp.servers.length > 0 && !(await exists(join(before.run!, "context", ".done")))) {
+				await mkdir(join(before.run!, "context"), { recursive: true });
+				const mcp = await fetchMcpContext({
+					config, cid: before.cid, title: before.title, ticketMd: await readText(join(before.run!, "ticket.md")), run: before.run!,
+					onEvent: (e) => note(runtime, context, before.id, { kind: "mcp", level: e.level, text: e.text }),
+					log: (line) => log(before, line),
+				}).catch((error) => {
+					log(before, `MCP context: ${message(error)}`);
+					return { used: [], skipped: ["error"] };
+				});
+				await writeFile(join(before.run!, "context", ".done"), `${Date.now()}\n`);
+				if (mcp.used.length > 0 || mcp.skipped.length > 0) {
+					await note(runtime, context, before.id, { kind: "mcp", level: mcp.used.length > 0 ? "info" : "warn", text: `MCP context: ${mcp.used.length} source(s) fetched${mcp.used.length > 0 ? ` (${mcp.used.map((u) => u.server).join(", ")})` : ""}${mcp.skipped.length > 0 ? `, ${mcp.skipped.length} skipped` : ""}` });
+				}
+			}
 			if (config.repos.length > 0) {
 				try {
 					const { run, worktree } = paths(before);

@@ -17,6 +17,7 @@ Do this:
 2. Write RUN_DIR/spec.md: goal, scope, out of scope, a "Where the change goes" section, acceptance criteria, edge cases, risks, open questions.
    "Where the change goes" names each repository that must change and what changes there, and the repositories you checked that need no change, one line each with the reason. If no code change is needed, say so there and set out what the user or operator should do instead.
    Write it in Simplified Technical English (the rules follow below). Short sentences, one meaning for one word, active voice.
+   When a business rule comes from a team document, find it with `ff docs search "<what you need>"` and cite the source it returns (for example `path/to/doc.md#Refunds`) in this section and in the acceptance criteria it affects.
    Add a "Diagram" section with one Mermaid diagram in a ```mermaid code block. It shows the behaviour the ticket changes:
    - a bug: the path to the failure, and where the fix goes (a flowchart or a sequenceDiagram);
    - a feature: the user flow or the data flow, with the new part marked.

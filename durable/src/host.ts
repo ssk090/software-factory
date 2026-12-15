@@ -29,6 +29,7 @@ import { containerName, dockerEnv, type EnvFactory, nodeEnvWith, reapOrphans, re
 import { cellEnv, git, gitIdentity, removeWorktree, useOriginUrl } from "./git.ts";
 import type { GitHost } from "./github.ts";
 import { chain, type Lanes, modelName, parseModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
+import { syncKnowledgeDir } from "./knowledge.ts";
 import { learn } from "./lessons.ts";
 import { createPipeline, duration, type PipelineInput, sumUsage } from "./pipeline.ts";
 import { FactoryAgent } from "./roles.ts";
@@ -109,6 +110,7 @@ export class Factory {
 	private budgetTimer: ReturnType<typeof setInterval> | null = null;
 	private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 	private feedbackTimer: ReturnType<typeof setInterval> | null = null;
+	private knowledgeTimer: ReturnType<typeof setInterval> | null = null;
 	/** When the last human-feedback sweep ran (POLL_INTERVAL between sweeps). */
 	private feedbackAt = 0;	/** Provider session id -> ticket id, for the throttle (filled as steps are looked up). */
 	private readonly sessions = new Map<string, string>();
@@ -195,6 +197,14 @@ export class Factory {
 			// Once a minute: if a served PR merged or closed, read what people said and learn from it.
 			watched.feedbackTimer = setInterval(() => void watched.checkHumanFeedback().catch((e) => log(`feedback: ${e instanceof Error ? e.message : e}`)), 60_000);
 			watched.feedbackTimer.unref();
+			if (config.knowledgeDir && config.knowledgeAuto) {
+				const sync = () => syncKnowledgeDir(config, config.knowledgeDir, (line) => log(`knowledge: ${line}`))
+					.then((r) => log(`knowledge: synced ${r.slug}: ${r.files} file(s) (${r.added} added, ${r.updated} updated, ${r.removed} removed)`))
+					.catch((e) => log(`knowledge sync: ${e instanceof Error ? e.message : e}`));
+				void sync();
+				watched.knowledgeTimer = setInterval(() => void sync(), config.knowledgeSyncSeconds * 1000);
+				watched.knowledgeTimer.unref();
+			}
 		}
 		return factory;
 	}
@@ -749,7 +759,9 @@ export class Factory {
 	async close(): Promise<void> {
 		if (this.budgetTimer !== null) clearInterval(this.budgetTimer);
 		if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
-		if (this.feedbackTimer !== null) clearInterval(this.feedbackTimer);		await this.harness.close(context);
+		if (this.feedbackTimer !== null) clearInterval(this.feedbackTimer);
+		if (this.knowledgeTimer !== null) clearInterval(this.knowledgeTimer);
+		await this.harness.close(context);
 		await this.throttle.flush();
 		if (this.lock !== null) await rm(this.lock, { force: true });
 	}

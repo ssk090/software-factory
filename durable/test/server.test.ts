@@ -102,6 +102,23 @@ describe("server", { timeout: 60_000 }, () => {
 		assert.equal(reset.aliases.plan, "spec");
 	});
 
+	it("Knowledge API: adds, lists, searches, updates and removes a document", async () => {
+		const empty = await (await fetch(`${url}/api/knowledge`)).json();
+		assert.deepEqual(empty.documents, []);
+		const added = await (await post("/api/knowledge", { id: "refund-policy", title: "Refund policy", content: "# Refund policy\n\nRefunds within thirty days." })).json();
+		assert.equal(added.document.id, "refund-policy");
+		assert.equal(added.documents.length, 1);
+		const searched = await (await fetch(`${url}/api/knowledge?q=refunds+within+thirty+days`)).json();
+		assert.ok(searched.search.hits.length > 0, JSON.stringify(searched));
+		assert.match(searched.search.hits[0].citation, /^dashboard#Refund policy$/);
+		const updated = await (await post("/api/knowledge", { action: "update", id: "refund-policy", content: "# Refund policy v2\n\nRefunds within sixty days." })).json();
+		assert.equal(updated.document.title, "Refund policy v2");
+		assert.equal((await post("/api/knowledge", { action: "update", id: "missing", content: "x" })).status, 400);
+		const removed = await (await post("/api/knowledge", { action: "remove", id: "refund-policy" })).json();
+		assert.equal(removed.removed, true);
+		assert.deepEqual(removed.documents, []);
+	});
+
 	it("with Choose models on, the run waits at Select models with your model, then goes on", async () => {
 		await post("/api/tickets/T-7/start", { gate: true, pickModels: true });
 		const ticket = async () => (await (await fetch(`${url}/api/tickets/T-7`)).json()).ticket;
