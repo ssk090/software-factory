@@ -15,6 +15,8 @@ import type { Ticket } from "./docs.ts";
 import type { Factory } from "./host.ts";
 import { branchChanges, stepDiff } from "./diff.ts";
 import { git } from "./git.ts";
+import { addDocument, listDocuments, removeDocument, searchKnowledge, syncKnowledgeDir } from "./knowledge.ts";
+import { mcpDoctor } from "./mcp.ts";
 import { Metrics } from "./metrics.ts";
 import { PHASES } from "./pipeline.ts";
 import { score } from "./sentry.ts";
@@ -22,7 +24,7 @@ import { type ConnectionKind, removeAgent, saveAgent, saveSetup, setAgentEnabled
 
 const context = BACKGROUND_CONTEXT;
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"]);
-const MAX_BODY = 64 * 1024;
+const MAX_BODY = 512 * 1024;
 /** How often the state stream looks for a change. */
 const STREAM_MS = 400;
 
@@ -225,6 +227,47 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			else if (typeof input.enabled === "boolean") await setAgentEnabled(factory.deps.config, role, input.enabled).catch(bad);
 			else await saveAgent(factory.deps.config, { role, prompt: input.prompt, skills: input.skills, cloneFrom: input.cloneFrom }).catch(bad);
 			return json(res, 200, { agents: (await setupView(factory.deps.config)).agents });
+		}
+		if (method === "GET" && area === "knowledge") {
+			const { config } = factory.deps;
+			const q = url.searchParams.get("q") ?? "";
+			const k = Number(url.searchParams.get("k") ?? "5");
+			return json(res, 200, {
+				documents: await listDocuments(config.indexDir),
+				knowledgeDir: config.knowledgeDir,
+				mcp: mcpDoctor(config),
+				...(q.trim() === "" ? {} : { search: await searchKnowledge(config.indexDir, q, { k: Number.isFinite(k) && k > 0 ? k : 5 }) }),
+			});
+		}
+		if (method === "POST" && area === "knowledge") {
+			const { config } = factory.deps;
+			const input = await body(req);
+			const action = typeof input.action === "string" ? input.action : "add";
+			const bad = (e: unknown): never => {
+				throw new HttpFail(400, e instanceof Error ? e.message : String(e));
+			};
+			if (action === "remove") {
+				const docId = str(input.id, "id", 120);
+				const removed = await removeDocument(config, docId).catch(bad);
+				return json(res, 200, { removed, documents: await listDocuments(config.indexDir) });
+			}
+			if (action === "sync") {
+				const dir = typeof input.dir === "string" && input.dir.trim() !== "" ? input.dir : config.knowledgeDir;
+				const result = await syncKnowledgeDir(config, dir, (line) => factory.deps.log?.(line)).catch(bad);
+				return json(res, 200, { ...result, documents: await listDocuments(config.indexDir) });
+			}
+			if (action === "add" || action === "update") {
+				const content = str(input.content, "content", 500_000);
+				const doc = await addDocument(config, {
+					id: typeof input.id === "string" ? input.id : undefined,
+					title: typeof input.title === "string" ? input.title : undefined,
+					content,
+					source: typeof input.source === "string" ? input.source : "dashboard",
+					mustExist: action === "update",
+				}, (line) => factory.deps.log?.(line)).catch(bad);
+				return json(res, 200, { document: doc, documents: await listDocuments(config.indexDir) });
+			}
+			throw new HttpFail(400, "unknown knowledge action");
 		}
 		if (method === "GET" && area === "performance") return json(res, 200, await performance());
 		if (method === "GET" && area === "scoreboard") return json(res, 200, await factory.scoreboard());

@@ -103,6 +103,10 @@ export async function buildPrompt(options: {
 	lessons?: string;
 	/** The code index is on (INDEX_AUTO): tell the agent how to search it. */
 	index?: boolean;
+	/** Knowledge base documents exist under INDEX_DIR. */
+	knowledge?: boolean;
+	/** MCP connectors are enabled and configured. */
+	mcp?: boolean;
 	/** The ticket's backend worktrees (BACKEND_REPOS), and the branch they were cut from. */
 	backends?: readonly { name: string; path: string; base?: string }[];
 	backendBase?: string;
@@ -136,7 +140,7 @@ Repositories in this factory: ${repoMap(repos)}. Search all of them with ff inde
 ${skills}${ste}${options.lessons ?? ""}${repoLine}${backendLine}
 Isolation: you are one of several agents working on different tickets at the same time, each in its own git worktree. Work only in your cwd (this ticket's worktree on branch ${options.branch}) and RUN_DIR. Do not read or change other worktrees. Do not use git stash (one stash is shared by every worktree), and do not create, switch, move or delete branches or tags: a git hook refuses it. A server or container you start must use ports PORT_BASE to PORT_BASE+${options.portSpan - 1} (PORT_BASE=${options.portBase}, PORT is set to it) and the compose project in COMPOSE_PROJECT_NAME, and you must stop it before you finish.
 
-Context: RUN_DIR=${options.run} TICKET=${options.cid} BASE=origin/${options.base} ROUND=${options.round} PR=${options.pr ?? "none yet"} VERIFY_CMD=${options.verifyCmd || "<none, use the repo documented checks>"}.${options.index ? ` Before walking files, search the code index: ff index search "<what you need>" answers with path:line hits (--k N for more, ff index map for the repo map).${repos.length > 0 ? ` For every UI and backend repo in the factory, use ff index search --all "<what you need>" (--repo <name> for one; ff index repos lists them; ff index map --repo <name> for a repo map).` : ""}` : ""}${options.context ? ` Read RUN_DIR/context.md first: it has the repository map and cross-repo leads (hybrid index and code-review-graph) for this ticket.` : ""} Do your job now.`;
+Context: RUN_DIR=${options.run} TICKET=${options.cid} BASE=origin/${options.base} ROUND=${options.round} PR=${options.pr ?? "none yet"} VERIFY_CMD=${options.verifyCmd || "<none, use the repo documented checks>"}.${options.index ? ` Before walking files, search the code index: ff index search "<what you need>" answers with path:line hits (--k N for more, ff index map for the repo map).${repos.length > 0 ? ` For every UI and backend repo in the factory, use ff index search --all "<what you need>" (--repo <name> for one; ff index repos lists them; ff index map --repo <name> for a repo map).` : ""}` : ""}${options.context ? ` Read RUN_DIR/context.md first: it has the repository map and cross-repo leads (hybrid index and code-review-graph) for this ticket.` : ""}${options.knowledge ? ` Knowledge base: search team documents with \`ff docs search "<what you need>"\` (it answers with source#heading citations). Cite the document source in spec.md and plan.md for every business rule that comes from a document.` : ""}${options.mcp ? ` External context from MCP servers is in RUN_DIR/context/ and listed in ticket.md: read those files and cite the source.` : ""} Do your job now.`;
 	return { prompt, skills: stepSkills(header, ticketMd) };
 }
 

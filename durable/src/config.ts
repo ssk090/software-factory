@@ -3,6 +3,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type BackendRepo, parseBackends } from "./backends.ts";
+import { loadMcpConfig, type McpConfig } from "./mcp.ts";
 import { type CatalogRepo, loadRepoCatalog } from "./repos.ts";
 
 export type Statuses = {
@@ -70,6 +71,14 @@ export type Config = {
 	readonly cacheVolume: string;
 	/** Where the codebase indexes live (state/index, inside the data folder every sandbox sees). */
 	readonly indexDir: string;
+	/** KNOWLEDGE_DIR: a folder or repo docs directory mirrored into the knowledge base. */
+	readonly knowledgeDir: string;
+	/** KNOWLEDGE_AUTO=0: no background folder sync. */
+	readonly knowledgeAuto: boolean;
+	/** Seconds between knowledge folder syncs. */
+	readonly knowledgeSyncSeconds: number;
+	/** MCP connectors (MCP=1, MCP_SERVERS_FILE): allowlisted read-only external context. */
+	readonly mcp: McpConfig;
 	/** INDEX_AUTO=0: never refresh indexes in the background (the commands still work). */
 	readonly indexAuto: boolean;
 	readonly gcDays: number;
@@ -204,6 +213,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		cacheVolume: env.CACHE_VOLUME ?? "factory-cache",
 		indexDir: resolve(env.INDEX_DIR || join(dataDir, "state", "index")),
 		indexAuto: flag(env.INDEX_AUTO, true),
+		knowledgeDir: (env.KNOWLEDGE_DIR ?? "").trim() === "" ? "" : resolve(here, (env.KNOWLEDGE_DIR ?? "").trim()),
+		knowledgeAuto: flag(env.KNOWLEDGE_AUTO, true),
+		knowledgeSyncSeconds: Math.max(60, num(env.KNOWLEDGE_SYNC_INTERVAL, 300, "KNOWLEDGE_SYNC_INTERVAL")),
+		mcp: loadMcpConfig(env),
 		gcDays: num(env.GC_DAYS, 14, "GC_DAYS"),
 		clickup,
 		sentry: {

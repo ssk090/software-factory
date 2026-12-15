@@ -165,6 +165,8 @@ export type Behaviour = {
 	coder?: string;
 	/** Seconds the coder's bash sleeps (to stop the factory mid-step). */
 	coderSleep?: number;
+	/** Called with every request the spec writer's conversation makes. */
+	onSpec?: (messages: readonly Message[]) => void;
 	/** Called with every request the coder's conversation makes. */
 	onCoder?: (messages: readonly Message[]) => void;
 	/** Called when the coder hears that its tool call was interrupted. */
@@ -215,6 +217,7 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		const done = (t: string) => fauxAssistantMessage(t);
 		const bash = (command: string) => fauxAssistantMessage(fauxToolCall("bash", { command }, { id: `b${messages.length}` }), { stopReason: "toolUse" });
 		const write = (path: string, content: string) => fauxAssistantMessage(fauxToolCall("write", { path, content }, { id: `w${messages.length}` }), { stopReason: "toolUse" });
+		if (prompt.includes("# Agent: spec writer")) behaviour.onSpec?.(messages);
 		if (prompt.includes("# Agent: coder")) behaviour.onCoder?.(messages);
 		if (prompt.includes("# Agent: code reviewer")) behaviour.onReview?.(messages);
 		const lastResult = messages.findLast((m) => m.role === "toolResult");
