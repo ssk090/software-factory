@@ -129,6 +129,11 @@ export type Ticket = {
 	resume: JsonObject | null;
 	/** Where the ticket came from, when the factory made it (a Sentry issue). */
 	source: { kind: "sentry"; issueId: string; shortId: string; permalink: string } | null;
+	/** Board metadata: source kind, assignee, requester and card type (old tickets may omit them). */
+	origin?: "clickup" | "sentry" | "prompt" | "github" | null;
+	assignee?: string | null;
+	requester?: string | null;
+	type?: "Bug" | "Feature" | "Chore" | null;
 	/** The approval (its time) whose spec.md and plan.md are attached to the tracker's ticket. */
 	attachedApproval?: number | null;
 	/** The approval (its time) whose note the spec writer and the planner applied. */

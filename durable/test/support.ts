@@ -105,6 +105,15 @@ export class FakeTracker implements Tracker {
 
 export class FakeGitHost implements GitHost {
 	readonly log: string[] = [];
+	readonly openPrs: import("../src/github.ts").OpenPull[] = [];
+	async listOpen() {
+		return [...this.openPrs];
+	}
+	checkStates: { name: string; bucket: "pass" | "fail" | "pending" | "skipping" }[] = [];
+	async checks() {
+		return this.checkStates;
+	}
+	reviewFails = false;
 	private prs = new Map<string, string>();
 	/** The body each PR was opened with, by URL. */
 	readonly bodies = new Map<string, string>();
@@ -130,10 +139,15 @@ export class FakeGitHost implements GitHost {
 		if (this.assignFails) throw new Error(`could not assign ${logins.join(",")}`);
 		this.log.push(`assign ${pr} ${logins.join(",")}`);
 	}
+	readonly prComments: { pr: string; body: string }[] = [];
 	async comment(_w: string, pr: string, body: string) {
+		this.prComments.push({ pr, body });
 		this.log.push(`comment ${pr} ${body.split("\n").at(-2) ?? ""}`.trim());
 	}
-	async review(_w: string, pr: string, _commit: string, _body: string, comments: readonly { path: string; line: number }[]) {
+	readonly prReviews: { pr: string; commit: string; body: string; comments: { path: string; line: number; start_line?: number; body: string }[] }[] = [];
+	async review(_w: string, pr: string, commit: string, body: string, comments: readonly { path: string; line: number; start_line?: number; body: string }[]) {
+		if (this.reviewFails) throw new Error("one line is outside the diff");
+		this.prReviews.push({ pr, commit, body, comments: [...comments] });
 		this.log.push(`review ${pr} ${comments.map((c) => `${c.path}:${c.line}`).join(" ")}`);
 	}
 	async ready(_w: string, pr: string) {

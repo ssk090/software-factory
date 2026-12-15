@@ -2,13 +2,14 @@
 // everything in it (examples 06-harness, 13-recovery, 31-reload-and-restart): the ticket pipelines,
 // their agent steps, the Sentry sync and the tracker pickup. Opening it resumes all of them where the
 // last process stopped. Other clients (the CLI, the dashboard) talk to this process, never to the file.
-import { link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import {
 	type Conversation,
 	type ConversationId,
+	configure,
 	createRegistry,
 	defineDoc,
 	defineExtension,
@@ -21,17 +22,19 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { backendCache, backendsDir, backendTree, removeBackendTree } from "./backends.ts";
+import { BoardPrsDoc, type BoardPr, type BoardPayload, buildBoard } from "./board.ts";
 import type { Config } from "./config.ts";
 import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, TicketDoc, TicketIndex } from "./docs.ts";
 import { containerName, dockerEnv, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
 import { cellEnv, git, gitIdentity, removeWorktree, useOriginUrl } from "./git.ts";
-import type { GitHost } from "./github.ts";
-import { chain, type Lanes, modelName, parseModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
-import { learn } from "./lessons.ts";
-import { createPipeline, duration, type PipelineInput, sumUsage } from "./pipeline.ts";
-import { FactoryAgent } from "./roles.ts";
+import type { GitHost, OpenPull } from "./github.ts";
+import { chain, type Lanes, modelName, parseModel, pickModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
+import { learn, readLessons } from "./lessons.ts";
+import { createPipeline, duration, type PipelineInput, PHASES, sumUsage } from "./pipeline.ts";
+import { buildPrompt, FactoryAgent, STEP_EXTENSIONS } from "./roles.ts";
 import { createSentrySync, mergeSync, type SentryApi, ticketFor } from "./sentry.ts";
 import { Throttle, type ThrottleStatus } from "./throttle.ts";
+import { redact } from "./secrets.ts";
 import { TicketGone, type Tracker } from "./tracker.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -107,6 +110,7 @@ export class Factory {
 	private budgetTimer: ReturnType<typeof setInterval> | null = null;
 	private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 	private feedbackTimer: ReturnType<typeof setInterval> | null = null;
+	private prTimer: ReturnType<typeof setInterval> | null = null;
 	/** When the last human-feedback sweep ran (POLL_INTERVAL between sweeps). */
 	private feedbackAt = 0;	/** Provider session id -> ticket id, for the throttle (filled as steps are looked up). */
 	private readonly sessions = new Map<string, string>();
@@ -191,6 +195,7 @@ export class Factory {
 			watched.budgetTimer.unref();
 			// Once a minute: if a served PR merged or closed, read what people said and learn from it.
 			watched.feedbackTimer = setInterval(() => void watched.checkHumanFeedback().catch((e) => log(`feedback: ${e instanceof Error ? e.message : e}`)), 60_000);
+			watched.prTimer = setInterval(() => void watched.syncBoardPrs().catch((e) => log(`board pr sync: ${e instanceof Error ? e.message : e}`)), config.pollSeconds * 1000);
 			watched.feedbackTimer.unref();
 		}
 		return factory;
@@ -502,6 +507,180 @@ export class Factory {
 		return (await this.ticket(ticketId))!;
 	}
 
+	/** The Work board payload: grouped columns from pipeline phases plus PR review cards. */
+	async board(): Promise<BoardPayload> {
+		const tickets = await this.tickets();
+		const prs = Object.values((await this.harness.snapshot(BoardPrsDoc, context))?.items ?? {});
+		return buildBoard({ tickets, prs, phases: PHASES });
+	}
+
+	/**
+	 * Sync open PRs for REPO and backend repos into BoardPrsDoc; upsert one review card per PR keyed
+	 * by repo and number, link it to the ticket whose PR URL or branch matches, keep review state on a
+	 * new head SHA (needs re-review), and mark merged/closed cards and their linked tickets.
+	 */
+	async syncBoardPrs(): Promise<{ upserted: number; prs: number }> {
+		const { config, gitHost } = this.deps;
+		if (gitHost.listOpen === undefined) return { upserted: 0, prs: 0 };
+		const targets: (string | undefined)[] = [undefined];
+		for (const b of config.backends) {
+			const slug = /github\.com[/:]([^/]+\/[^/]+?)(?:\.git)?$/.exec(b.url)?.[1];
+			if (slug && !targets.includes(slug)) targets.push(slug);
+		}
+		const open: OpenPull[] = [];
+		for (const repo of targets) {
+			for (const pr of await gitHost.listOpen(config.repo, repo ? { repo } : {}).catch(() => [] as OpenPull[])) {
+				if (!open.some((p) => p.url === pr.url)) open.push(pr);
+			}
+		}
+		const tickets = await this.tickets();
+		const seen = new Set<string>();
+		let upserted = 0;
+		await this.root.commit(async (tx) => {
+			const doc = await tx.doc(BoardPrsDoc);
+			const now = Date.now();
+			for (const pr of open) {
+				const repo = pr.repo || (/github\.com[/:]([^/]+\/[^/]+?)\/pull\//.exec(pr.url)?.[1] ?? "repo");
+				const key = `${repo}#${pr.number}`;
+				seen.add(key);
+				const checks = await gitHost.checks?.(config.repo, pr.url).catch(() => []) ?? [];
+				const counts = { pass: 0, fail: 0, pending: 0, skipping: 0 };
+				for (const c of checks) counts[c.bucket] += 1;
+				const linked = tickets.find((t) => t.pr === pr.url || (t.branch !== null && t.branch === pr.branch)) ?? null;
+				const old = doc.items[key];
+				const headChanged = old !== undefined && old.reviewedSha !== null && old.headSha !== pr.headSha;
+				const reviewState: BoardPr["reviewState"] = old === undefined
+					? pr.reviewDecision === "APPROVED" ? "approved" : pr.reviewDecision === "CHANGES_REQUESTED" ? "changes_requested" : "needs_review"
+					: headChanged ? "needs_review"
+					: old.reviewState === "reviewing" && old.headSha === pr.headSha ? "reviewing"
+					: old.reviewState === "needs_review" && pr.reviewDecision === "APPROVED" ? "approved"
+					: old.reviewState;
+				const item: BoardPr = {
+					key, repo, number: pr.number, url: pr.url, title: pr.title, author: pr.author, branch: pr.branch, base: pr.base,
+					headSha: pr.headSha, linkedTicket: linked?.id ?? old?.linkedTicket ?? null, age: pr.age, state: "open",
+					reviewState, reviewedSha: old?.reviewedSha ?? null, lastVerdict: old?.lastVerdict ?? null, rounds: old?.rounds ?? 0,
+					spentUsd: old?.spentUsd ?? 0, checks: counts, conversationId: old?.conversationId ?? null, updated: now,
+				};
+				if (old === undefined || JSON.stringify(old) !== JSON.stringify(item)) {
+					doc.items[key] = item;
+					upserted += 1;
+				}
+			}
+			// Known items no longer open: merged or closed (poll their feedback), and update the linked ticket.
+			for (const [key, item] of Object.entries(doc.items)) {
+				if (seen.has(key) || item.state !== "open") continue;
+				const fb = await gitHost.feedback(config.repo, item.url).catch(() => null);
+				if (fb === null || fb.state === "OPEN") continue;
+				item.state = fb.state === "MERGED" ? "merged" : "closed";
+				item.reviewState = item.state;
+				item.updated = now;
+				upserted += 1;
+				const linkedId = item.linkedTicket ?? tickets.find((t) => t.pr === item.url || t.branch === item.branch)?.id ?? null;
+				if (linkedId !== null) {
+					const ticket = (await tx.doc(TicketDoc, linkedId, linkedId)) as Ticket;
+					const prevHuman = ticket.human;
+					ticket.human = { at: now, state: fb.state, comments: prevHuman?.comments ?? [] };
+					if (prevHuman?.reworked !== undefined) ticket.human.reworked = prevHuman.reworked;
+					addEvent(ticket, { kind: "pr", text: `PR ${item.state === "merged" ? "merged" : "closed"}: ${item.url}` });
+					ticket.updated = now;
+				}
+			}
+		}, context);
+		return { upserted, prs: open.length };
+	}
+
+	/**
+	 * Review one PR card: a read-only reviewer step (agents/review.md contract) with its own
+	 * conversation stored on the item, posting findings as a PR review/comment (never an approval,
+	 * never pushing). A comment line outside the diff falls back into the review body. Capped rounds.
+	 */
+	async reviewBoardPr(key: string): Promise<BoardPr> {
+		const { config, gitHost } = this.deps;
+		const snapshot = await this.harness.snapshot(BoardPrsDoc, context);
+		const item = snapshot?.items[key];
+		if (item === undefined) throw new Error(`no PR review card for ${key}`);
+		if (item.state !== "open") throw new Error(`PR ${key} is ${item.state}`);
+		if (item.rounds >= config.maxReviewRounds) throw new Error(`PR ${key} reached MAX_REVIEW_ROUNDS=${config.maxReviewRounds}`);
+		if (item.reviewState === "reviewing") throw new Error(`PR ${key} is already being reviewed`);
+		await this.root.commit(async (tx) => {
+			const doc = await tx.doc(BoardPrsDoc);
+			if (doc.items[key] !== undefined) doc.items[key]!.reviewState = "reviewing";
+		}, context);
+		const round = item.rounds + 1;
+		const safe = key.replace(/[^A-Za-z0-9._-]+/g, "-");
+		const run = join(config.stateDir, "pr-reviews", safe);
+		await mkdir(run, { recursive: true });
+		const linked = item.linkedTicket === null ? null : await this.ticket(item.linkedTicket);
+		if (linked?.run !== null && linked?.run !== undefined) {
+			for (const file of ["spec.md", "plan.md"]) await copyFile(join(linked.run, file), join(run, file)).catch(() => undefined);
+		}
+		const picked = await pickModel({ lanes: this.deps.lanes, models: this.deps.models, role: "review", attempt: 1, avoidFamily: null, skip: () => null });
+		if (picked.model === null) {
+			await this.root.commit(async (tx) => { const doc = await tx.doc(BoardPrsDoc); if (doc.items[key]) doc.items[key]!.reviewState = "needs_review"; }, context);
+			throw new Error("no usable model for the review agent");
+		}
+		let conversationId = 0;
+		await this.root.commit(async (tx) => {
+			const conv = await tx.createConversation({ ownership: { kind: "ownerless" } });
+			await configure(tx, conv.id, { model: picked.model!, cwd: config.repo, extensions: STEP_EXTENSIONS, tools: null, modelTools: null });
+			Object.assign(await tx.doc(StepDoc, conv.id), { ticketId: key, name: `pr-review-${item.number}-${round}`, role: "review", worktree: config.repo, run, slot: 0 });
+			conversationId = conv.id;
+		}, context);
+		const built = await buildPrompt({
+			here: config.here, role: "review", round, cid: key, branch: item.branch, base: item.base, run, worktree: config.repo, pr: item.url,
+			verifyCmd: config.verifyCmd, portBase: config.cellPortStart, portSpan: config.cellPortSpan,
+			repoSkillDirs: config.repoSkillDirs, skillsPath: config.skillsPath, lessons: await readLessons(config.stateDir, "review"),
+			index: config.indexAuto, log: () => undefined,
+		});
+		const content = `${built.prompt}\n\nPR review card: ${item.repo}#${item.number} (${item.url}), branch ${item.branch} -> ${item.base}, head ${item.headSha}. Read-only: do not push or approve. Write RUN_DIR/review-${round}.md and RUN_DIR/review-${round}.comments.json.${linked ? ` The linked ticket is ${linked.cid}: spec.md and plan.md are in RUN_DIR.` : ""}`;
+		const handle = await this.harness.conversation(conversationId as ConversationId, context);
+		if (handle === undefined) throw new Error("the PR review conversation is gone");
+		const submission = await handle.submit({ type: "input", content, requestId: `pr-review:${key}:${round}:${item.headSha}` }, context);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), config.agentTimeoutMs)));
+		const settled = await Promise.race([submission.wait(context), timeout]).finally(() => clearTimeout(timer));
+		if (settled === "timeout") await handle.abort(context).catch(() => undefined);
+		const ok = settled !== "timeout" && settled.status === "done";
+		const usage = sumUsage(await this.harness.snapshot(UsageDoc, conversationId as ConversationId, context).catch(() => undefined));
+		let verdict: "PASS" | "FIX" = "FIX";
+		let lastVerdict: "PASS" | "FIX" | null = null;
+		if (ok) {
+			const review = await readFile(join(run, `review-${round}.md`), "utf8").catch(() => "");
+			const lastLine = review.split("\n").map((l) => l.trim()).filter((l) => l !== "").at(-1) ?? "";
+			const declared = /^VERDICT: (PASS|FIX)$/.exec(lastLine)?.[1] ?? null;
+			const blocking = review.split("\n").some((l) => /P1|P2|🔴|\bblocking\b/i.test(l));
+			verdict = declared === "PASS" && !blocking ? "PASS" : "FIX";
+			lastVerdict = verdict;
+			const body = redact(review.trim() === "" ? `Review ran but wrote no review-${round}.md.` : review).text;
+			let comments: { path: string; line: number; start_line?: number; body: string }[] = [];
+			try {
+				const raw = JSON.parse(await readFile(join(run, `review-${round}.comments.json`), "utf8")) as unknown;
+				if (Array.isArray(raw)) comments = raw.filter((c): c is { path: string; line: number; start_line?: number; body: string } => typeof c === "object" && c !== null && typeof (c as { path?: unknown }).path === "string" && typeof (c as { line?: unknown }).line === "number" && typeof (c as { body?: unknown }).body === "string").slice(0, 5).map((c) => ({ ...c, body: redact(c.body).text }));
+			} catch {
+				comments = [];
+			}
+			if (gitHost.review !== undefined) {
+				const refused = await gitHost.review(config.repo, item.url, item.headSha || "HEAD", body, comments).then(() => null, (e: unknown) => (e instanceof Error ? e.message : String(e)));
+				if (refused !== null && comments.length > 0) {
+					const listed = comments.map((c) => `**\`${c.path}:${c.start_line !== undefined ? `${c.start_line}-` : ""}${c.line}\`**\n\n${c.body}`).join("\n\n---\n\n");
+					await gitHost.comment(config.repo, item.url, `${body}\n\n## Inline comments\n\n${listed}`).catch(() => undefined);
+				}
+			} else await gitHost.comment(config.repo, item.url, body).catch(() => undefined);
+		}
+		let updated: BoardPr = { ...item, conversationId, rounds: round, lastVerdict, updated: Date.now() };
+		await this.root.commit(async (tx) => {
+			const doc = await tx.doc(BoardPrsDoc);
+			const old = doc.items[key] ?? item;
+			updated = {
+				...old, conversationId, rounds: round, lastVerdict, updated: Date.now(), spentUsd: old.spentUsd + (usage?.cost ?? 0),
+				reviewedSha: ok ? old.headSha : old.reviewedSha,
+				reviewState: ok ? (verdict === "PASS" ? "approved" : "changes_requested") : "needs_review",
+			};
+			doc.items[key] = updated;
+		}, context);
+		return updated;
+	}
+
 	/**
 	 * Read the PR's review and comment bodies once it is merged or closed, and turn what people said
 	 * into lessons for the agents that change code. One sweep per POLL_INTERVAL; an open PR waits.
@@ -744,7 +923,8 @@ export class Factory {
 	async close(): Promise<void> {
 		if (this.budgetTimer !== null) clearInterval(this.budgetTimer);
 		if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
-		if (this.feedbackTimer !== null) clearInterval(this.feedbackTimer);		await this.harness.close(context);
+		if (this.feedbackTimer !== null) clearInterval(this.feedbackTimer);
+		if (this.prTimer !== null) clearInterval(this.prTimer);		await this.harness.close(context);
 		await this.throttle.flush();
 		if (this.lock !== null) await rm(this.lock, { force: true });
 	}
