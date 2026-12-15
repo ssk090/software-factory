@@ -9,9 +9,15 @@ import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { TaskId } from "@earendil-works/pi-durable";
 import { type Config, loadConfig } from "./config.ts";
 import type { Ticket } from "./docs.ts";
-import { git, run, useOriginUrl } from "./git.ts";
+import { git, gitIdentity, run, useOriginUrl } from "./git.ts";
 import { GitHubCli } from "./github.ts";
+import { context7Doctor } from "./context7.ts";
+import { egressDoctor } from "./egress.ts";
 import { Factory, type HostDeps, type Scoreboard } from "./host.ts";
+import { integrate } from "./integrate.ts";
+import { knowledgeCommand, knowledgeDoctor, listDocuments } from "./knowledge.ts";
+import { mcpDoctor } from "./mcp.ts";
+
 import { requestJson } from "./http.ts";
 import { writeIndexCatalog } from "./index/catalog.ts";
 import { indexCommand } from "./index/cli.ts";
@@ -23,16 +29,21 @@ import { learnedVerify, lessons } from "./lessons.ts";
 import { SentryClient } from "./sentry.ts";
 import { type ThrottleStatus, usd } from "./throttle.ts";
 import { startServer } from "./server.ts";
+import { warmStatus } from "./warm.ts";
 import { ClickUp } from "./tracker.ts";
 
 const USAGE = `usage: ff <command>
   serve                      run the factory and its dashboard (DASH_HOST:DASH_PORT, default 127.0.0.1:8090)
   spec <ticket>              plan the spec, then wait for your approval (dashboard, ff approve, or S_APPROVED)
-  run <ticket> [--fresh] [--gate] [--build]
-                             the whole pipeline without the spec gate (--gate: with it; --build: from an approved spec)
+  run <ticket> [--fresh] [--gate] [--build] [--yes]
+                             the whole pipeline without the spec gate (--gate: with it; --build: from an approved spec; --yes: accept triage)
   approve <ticket> [note]    approve a spec; the note goes to the coder
   claims <ticket> [wait|warn]
                              set this ticket's file-claim overlap policy (default from CLAIMS)
+}
+  accept <ticket>            accept a READY triage report so the spec starts
+  triggers [run <name>]      list scheduled triggers, or run one now
+
   steer <ticket> <message>   a message into the ticket's running agent step
   stop <ticket>              stop a ticket's pipeline (worktree and branch stay)
   pause <ticket>             pause a running ticket: it holds before its next phase and model request
@@ -46,7 +57,12 @@ const USAGE = `usage: ff <command>
   sentry [sync]              production issues, by Fix first (sync: ask Sentry now)
   fix <sentry issue id>      make a ticket from a Sentry issue and plan its spec
   sprint                     your tasks in the current ClickUp sprint
+  issues [--all]             open GitHub issues assigned to you (--all: every matching open issue)
   index <command>            the codebase index: build, update, status, repos, search, map, bench, clean (--all / --repo NAME for the catalog)
+  integrate [--into B] [--label L] [--pr N ...] [--include-drafts] [--fresh]
+                             merge open factory PRs one by one into an integration branch (default integration/factory)
+  docs <command>             knowledge base: list, search <query>, add <file>, update <id> <file>, remove <id>, sync [dir]
+
   gc [days]                  remove worktrees of merged or closed PRs, or idle ones
   doctor                     check everything a run needs
   health                     exit 0 when the factory serves (container healthcheck)
@@ -140,7 +156,7 @@ async function serve(config: Config) {
 /** ff run / ff spec: through the serving factory, or hosted here until the ticket stops or waits. */
 async function runTicket(config: Config, args: string[], gate: boolean) {
 	const ref = ticketArg(args);
-	const options = { gate: gate || args.includes("--gate"), build: args.includes("--build"), fresh: args.includes("--fresh") };
+	const options = { gate: gate || args.includes("--gate"), build: args.includes("--build"), fresh: args.includes("--fresh"), yes: args.includes("--yes") };
 	if ((await server(config)) !== null) {
 		const r = await call<{ ticketId: string; started: boolean }>(config, `/api/tickets/${encodeURIComponent(ref)}/start`, options);
 		console.log(r.started ? `started ${ref}: follow it on the dashboard or with ff show ${ref}` : `${ref} is already running`);
@@ -277,10 +293,14 @@ async function doctor(config: Config) {
 			no(`Sentry: ${error instanceof Error ? error.message : error}`);
 		}
 	} else warn("Sentry not set up (SENTRY_AUTH_TOKEN, SENTRY_ORG): no production issues on the dashboard");
+	const warm = await warmStatus(config);
+	warm.ok ? ok(warm.text) : warn(warm.text);
 	if (config.sandbox === "docker") {
 		(await run("docker", ["info"])).code === 0 ? ok("docker") : no("Docker is not running (or set SANDBOX=none)");
 		(await run("docker", ["image", "inspect", config.sandboxImage])).code === 0 ? ok(`sandbox image ${config.sandboxImage}`) : no(`no image ${config.sandboxImage}: docker build -t ${config.sandboxImage} .`);
 	} else warn("SANDBOX=none: agents' commands run unconfined on this machine");
+	const egress = egressDoctor(config);
+	egress.ok ? ok(egress.text) : warn(egress.text);
 	const lanes = await loadLanes(process.env.LANES_FILE || join(config.here, "durable", "lanes.json"));
 	const models = builtinModels();
 	let coder: string | null = null;
@@ -313,6 +333,15 @@ async function doctor(config: Config) {
 		const graph = await run(config.graphCommand, ["-v"]);
 		graph.code === 0 ? ok(`code-review-graph ${config.graphCommand}`) : warn(`GRAPH_CONTEXT=1 but ${config.graphCommand} did not answer (the hybrid index still works)`);
 	} else warn("GRAPH_CONTEXT=0: the spec gets hybrid-index context only, no code-review-graph MCP leads");
+	const gh = config.githubIssues;
+	if (gh.repo !== "") ok(`GitHub issues: ${gh.repo}${gh.label ? ` label=${gh.label}` : ""}${gh.assignee ? ` assignee=${gh.assignee}` : ""} (comments ${gh.writeComments ? "on" : "off"}, close on merge ${gh.closeOnMerge ? "on" : "off"})`);
+	else warn("GitHub issues off (set GITHUB_ISSUES_REPO or a GitHub origin for the issues source)");
+	const kb = knowledgeDoctor(config, (await listDocuments(config.indexDir)).length);
+	kb.ok ? ok(kb.text) : warn(kb.text);
+	for (const line of mcpDoctor(config)) line.ok ? ok(line.text) : warn(line.text);
+	const docs = context7Doctor(config);
+	docs.ok ? ok(docs.text) : warn(docs.text);
+
 	const file = process.env.FACTORY_CONFIG || join(config.here, "config.env");
 	const mode = await stat(file).then((s) => s.mode & 0o077, () => 0);
 	if (mode !== 0) warn(`${file} holds secrets but others can read it (chmod 600)`);
@@ -347,6 +376,24 @@ async function main() {
 			const mode = (args.find((a) => a === "wait" || a === "warn") ?? config.claimsMode) as "wait" | "warn";
 			const t = await call<Ticket>(config, `/api/tickets/${encodeURIComponent(ref)}/claims`, { mode });
 			return console.log(`claims policy for ${t.cid}: ${mode}`);
+		}
+		case "accept": {
+			const ref = ticketArg(args);
+			const t = await call<Ticket>(config, `/api/tickets/${encodeURIComponent(ref)}/accept-triage`, { by: "you" });
+			return console.log(`triage accepted for ${t.cid}: the spec starts`);
+		}
+		case "triggers": {
+			if (args[0] === "run") {
+				const name = args[1];
+				if (!name) fail("usage: ff triggers [run <name>]");
+				const r = await call<{ ticketId: string; url: string }>(config, `/api/triggers/${encodeURIComponent(name)}/run`, {});
+				return console.log(`trigger ${name} started ticket ${r.ticketId}: ${r.url}`);
+			}
+			const view = await readOnly(config, () => call<{ triggers: { name: string; kind: string; enabled: boolean; intervalSeconds: number; cron: string; maxPerDay: number; prompt: string; state: { lastRunAt: number; lastResult: string; lastError: string | null; day: string; count: number } | null }[] }>(config, "/api/lifecycle"), async (f) => f.lifecycleView());
+			if (view.triggers.length === 0) return console.log(`no triggers configured (set TRIGGERS_FILE)`);
+			for (const t of view.triggers) console.log(`  ${t.name.padEnd(18)} ${t.enabled ? "on " : "off"} ${t.kind.padEnd(7)} ${t.cron || `${t.intervalSeconds}s`}  cap ${t.maxPerDay}/day  ${t.state ? `${t.state.lastResult} (${t.state.day}, ${t.state.count})` : "never"}`);
+			return;
+
 		}
 		case "stop": {
 			const ref = ticketArg(args);
@@ -427,6 +474,13 @@ async function main() {
 			const r = await call<{ ticketId: string }>(config, `/api/sentry/${encodeURIComponent(id)}/fix`, {});
 			return console.log(`ticket ${r.ticketId} created, its spec is being planned`);
 		}
+		case "issues": {
+			const mine = !args.includes("--all");
+			const data = await call<{ configured: boolean; repo: string; issues: { id: string; title: string; assignee: string | null; labels: string[]; url: string; factory: Ticket | null }[] }>(config, `/api/github/issues?mine=${mine ? "1" : "0"}`);
+			if (!data.configured) fail("GitHub issues are not configured: set GITHUB_ISSUES_REPO (or GH_REPO / a GitHub origin)");
+			for (const issue of data.issues) console.log(`  ${issue.id.padEnd(8)} ${(issue.factory?.state ?? "-").padEnd(12)} ${issue.assignee ?? "-"}  ${issue.title}  ${issue.url}`);
+			return;
+		}
 		case "sprint": {
 			const s = await call<{ sprint?: { name: string }; tasks?: { cid: string; title: string; status: string; factory: Ticket | null }[]; error?: string }>(config, "/api/sprint?refresh=1");
 			if (s.error) fail(s.error);
@@ -436,6 +490,48 @@ async function main() {
 		}
 		case "index":
 			return indexCommand(config, args);
+		case "integrate": {
+			let into: string | undefined;
+			let label: string | undefined;
+			let includeDrafts = false;
+			let fresh = false;
+			const prs: number[] = [];
+			for (let i = 0; i < args.length; i++) {
+				const arg = args[i]!;
+				if (arg === "--into") into = args[++i];
+				else if (arg === "--label") label = args[++i];
+				else if (arg === "--include-drafts") includeDrafts = true;
+				else if (arg === "--fresh") fresh = true;
+				else if (arg === "--pr") {
+					for (const part of (args[++i] ?? "").split(",")) {
+						const n = Number(part);
+						if (!Number.isInteger(n) || n < 1) fail("usage: ff integrate [--pr N ...]");
+						prs.push(n);
+					}
+				} else if (arg.startsWith("--into=")) into = arg.slice(7);
+				else if (arg.startsWith("--label=")) label = arg.slice(8);
+				else if (arg.startsWith("--pr=")) {
+					for (const part of arg.slice(5).split(",")) {
+						const n = Number(part);
+						if (!Number.isInteger(n) || n < 1) fail("usage: ff integrate [--pr N ...]");
+						prs.push(n);
+					}
+				} else fail(`unknown option ${arg}\n${USAGE}`);
+			}
+			const lanes = await loadLanes(process.env.LANES_FILE || join(config.here, "durable", "lanes.json"));
+			const identity = await gitIdentity(config.repo);
+			const report = await integrate({ config, gitHost: new GitHubCli(), models: builtinModels(), lanes, identity, log: (line) => console.log(line) }, { into, label, includeDrafts, fresh, prs });
+			console.log(`integrate ${report.into}: ${report.merged.length} merged, ${report.skipped.length} skipped, ${report.blocked.length} blocked (logs ${report.logs})`);
+			if (!report.ok) process.exitCode = 1;
+			return;
+		}
+		case "docs":
+			try {
+				return await knowledgeCommand(config, args);
+			} catch (error) {
+				fail(error instanceof Error ? error.message : String(error));
+			}
+
 		case "gc": {
 			if ((await server(config)) !== null) {
 				const r = await call<{ removed: string[] }>(config, "/api/gc", {});
@@ -451,8 +547,14 @@ async function main() {
 				await factory.close();
 			}
 		}
-		case "doctor":
+		case "doctor": {
+			const lifecycle = config.lifecycle;
+			console.log(`  ok    lifecycle: ${lifecycle.source} (${lifecycle.phases.length} phase(s), ${lifecycle.rules.length} rule(s))${config.triage ? ", triage on" : ""}`);
+			if (config.triggers.triggers.length > 0) console.log(`  ok    triggers: ${config.triggers.triggers.filter((t) => t.enabled).length} enabled of ${config.triggers.triggers.length} (${config.triggers.file})`);
+			else console.log("  warn  no triggers configured (set TRIGGERS_FILE)");
 			process.exitCode = await doctor(config);
+			return;
+		}
 			return;
 		case "health": {
 			// The container healthcheck: the factory serves and answers.

@@ -23,30 +23,40 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { backendCache, backendsDir, backendTree, removeBackendTree } from "./backends.ts";
 import type { Config } from "./config.ts";
-import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, TicketDoc, TicketIndex } from "./docs.ts";
+import { createContext7Extension } from "./context7.ts";
+import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, type TicketAttachment, TicketDoc, TicketIndex } from "./docs.ts";
 import { ClaimsDoc, isSharedPath, pathConflict, releaseClaims } from "./claims.ts";
+import { egressEnv, removeEgress } from "./egress.ts";
 import { containerName, dockerEnv, ensureContainer, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
 import { cellEnv, git, gitIdentity, gitOk, push, removeWorktree, repoLocked, useOriginUrl } from "./git.ts";
 import type { GitHost } from "./github.ts";
 import { chain, family, type Lanes, modelName, parseModel, pickModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
 import { indexScope } from "./index/options.ts";
+import { evaluateRules, type EventKind, type RuleContext } from "./lifecycle.ts";
+import { syncKnowledgeDir } from "./knowledge.ts";
 import { learn, readLessons } from "./lessons.ts";
+
 import { createPipeline, duration, type PipelineInput, sumUsage } from "./pipeline.ts";
 import { buildPrompt, FactoryAgent, hasRole, STEP_EXTENSIONS } from "./roles.ts";
 import { redact } from "./secrets.ts";
 import { createSentrySync, mergeSync, type SentryApi, ticketFor } from "./sentry.ts";
+import { gcWarm } from "./warm.ts";
+import { GitHubIssuesCli, SourcesTracker, githubNumber, isGithubId, localIdOf, writeLocalPrompt, type GitHubIssuesApi, type LocalPrompt } from "./sources.ts";
+
 import { Throttle, type ThrottleStatus } from "./throttle.ts";
 import { TicketGone, type Tracker } from "./tracker.ts";
+import { dayKey, TriggersDoc, triggerDue, triggerPromptHash, type Trigger, type TriggerRunState } from "./triggers.ts";
 
 const context = BACKGROUND_CONTEXT;
 export const STEER_PREFIX = "Steer from the person watching this run (follow it; where it conflicts with earlier instructions, it wins):";
 
 /** The background loops this factory runs, so a restart does not start a second one. */
-const Loops = defineDoc<{ sentry: number | null; pickup: number | null; baseWatch: number | null }>({
+const Loops = defineDoc<{ sentry: number | null; pickup: number | null; baseWatch: number | null; triggers: number | null }>({
 	kind: "factory.loops",
 	version: 1,
 	scope: "session",
-	initial: () => ({ sentry: null, pickup: null, baseWatch: null }),
+	initial: () => ({ sentry: null, pickup: null, baseWatch: null, triggers: null }),
+
 });
 
 export type HostDeps = {
@@ -57,6 +67,8 @@ export type HostDeps = {
 	/** Where Settings saves the lanes (LANES_FILE). None: the change lasts until a restart. */
 	readonly lanesFile?: string;
 	readonly tracker: Tracker;
+	/** GitHub issues API for the intake source and write-back; tests pass a fake. */
+	readonly githubIssues?: GitHubIssuesApi | null;
 	readonly gitHost: GitHost;
 	readonly sentry: SentryApi | null;
 	readonly envFor?: EnvFactory;
@@ -71,7 +83,7 @@ export type HostDeps = {
 	readonly readOnly?: boolean;
 };
 
-export type StartOptions = { gate?: boolean; build?: boolean; fresh?: boolean; autoApprove?: boolean; pickModels?: boolean };
+export type StartOptions = { gate?: boolean; build?: boolean; fresh?: boolean; autoApprove?: boolean; pickModels?: boolean; yes?: boolean };
 
 /** The factory's own quality numbers, over every ticket it ran. */
 export type Scoreboard = {
@@ -111,6 +123,7 @@ export class Factory {
 	private budgetTimer: ReturnType<typeof setInterval> | null = null;
 	private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 	private feedbackTimer: ReturnType<typeof setInterval> | null = null;
+	private knowledgeTimer: ReturnType<typeof setInterval> | null = null;
 	/** When the last human-feedback sweep ran (POLL_INTERVAL between sweeps). */
 	private feedbackAt = 0;	/** Provider session id -> ticket id, for the throttle (filled as steps are looked up). */
 	private readonly sessions = new Map<string, string>();
@@ -136,6 +149,7 @@ export class Factory {
 		useOriginUrl(config.originUrl);
 		const envFor = deps.envFor ?? (config.sandbox === "docker" ? dockerEnv : nodeEnvWith(config.indexDir));
 		const identity = await gitIdentity(config.repo);
+		const tracker = deps.tracker instanceof SourcesTracker ? deps.tracker : new SourcesTracker(config, deps.tracker, deps.githubIssues ?? new GitHubIssuesCli());
 		// Every model request goes through the throttle: rate limits, the daily budget, paused tickets.
 		let factory: Factory | undefined;
 		const throttle = await Throttle.open(config.limits, {
@@ -144,19 +158,23 @@ export class Factory {
 		});
 		const models = throttle.wrap(deps.models);
 		const { Pipeline, extension, wake } = createPipeline({
-			config, tracker: deps.tracker, gitHost: deps.gitHost, lanes: deps.lanes, models, envFor, identity, log,
+			config, tracker, gitHost: deps.gitHost, lanes: deps.lanes, models, envFor, identity, log,
 			gatePollMs: deps.gatePollMs, admitPollMs: deps.admitPollMs,
 		});
 		const registry = createRegistry();
 		registry.install(CodingTools);
 		registry.install(FactoryAgent);
+		registry.install(createContext7Extension(config, log));
 		registry.install(extension);
 		const SentrySync = deps.sentry === null ? null : createSentrySync({ config, api: deps.sentry, log });
 		if (SentrySync !== null) registry.install(defineExtension({ name: "factory-sentry", tasks: [SentrySync] }));
-		const Pickup = createPickup(config, deps.tracker, log);
+		const Pickup = createPickup(config, tracker, log);
 		registry.install(defineExtension({ name: "factory-pickup", tasks: [Pickup] }));
 		const BaseWatch = config.baseWatch ? createBaseWatch(config, log, () => (factory as Factory).revalidateBase()) : null;
 		if (BaseWatch !== null) registry.install(defineExtension({ name: "factory-base-watch", tasks: [BaseWatch] }));
+		const TriggerSync = config.triggers.triggers.some((t) => t.enabled) ? createTriggerSync(config, log, () => (factory as Factory).triggerTick()) : null;
+		if (TriggerSync !== null) registry.install(defineExtension({ name: "factory-triggers", tasks: [TriggerSync] }));
+
 		const storage = deps.memory ? new MemoryStorage() : await openNodeSqliteStorage(join(config.stateDir, "factory.sqlite"));
 		const harness = await Harness.open(
 			storage,
@@ -172,14 +190,14 @@ export class Factory {
 					const ticket = await read.snapshot(TicketDoc, step.ticketId, envContext);
 					const cid = ticket?.cid ?? step.ticketId;
 					const cell = cellEnv({ cid, slot: step.slot, hooksDir: join(step.run, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity });
-					return envFor({ worktree: step.worktree, run: step.run, cell, container: containerName(config, cid) });
+					return envFor({ worktree: step.worktree, run: step.run, cell, container: containerName(config, cid), env: egressEnv(config.egress, config.dataDir) });
 				},
 				onReport: (error) => log(`pi-durable: ${error instanceof Error ? error.message : String(error)}`),
 			},
 			context,
 		);
 		const root = await harness.root(context);
-		factory = new Factory(harness, root, deps, Pipeline, lock, throttle, wake);
+		factory = new Factory(harness, root, { ...deps, tracker }, Pipeline, lock, throttle, wake);
 		if (!deps.readOnly) {
 			// Commands a crashed factory left running would race the resumed agents: end them first.
 			for (const ticket of await factory.tickets()) {
@@ -190,7 +208,8 @@ export class Factory {
 			}
 			// The factory was off: that time is not the running agents' own time (AGENT_TIMEOUT).
 			await factory.accountForDowntime();
-			await factory.ensureLoops(config.sentry.token !== "" && config.sentry.org !== "" ? SentrySync : null, config.autoPickup ? Pickup : null, BaseWatch);
+			await factory.ensureLoops(config.sentry.token !== "" && config.sentry.org !== "" ? SentrySync : null, config.autoPickup ? Pickup : null, BaseWatch, TriggerSync);
+
 			harness.resume(); // every pipeline, step and loop continues where the last process stopped
 			const watched = factory;
 			watched.budgetTimer = setInterval(() => void watched.watchBudget().catch((e) => log(`budget: ${e instanceof Error ? e.message : e}`)), 15_000);
@@ -198,6 +217,14 @@ export class Factory {
 			// Once a minute: if a served PR merged or closed, read what people said and learn from it.
 			watched.feedbackTimer = setInterval(() => void watched.checkHumanFeedback().catch((e) => log(`feedback: ${e instanceof Error ? e.message : e}`)), 60_000);
 			watched.feedbackTimer.unref();
+			if (config.knowledgeDir && config.knowledgeAuto) {
+				const sync = () => syncKnowledgeDir(config, config.knowledgeDir, (line) => log(`knowledge: ${line}`))
+					.then((r) => log(`knowledge: synced ${r.slug}: ${r.files} file(s) (${r.added} added, ${r.updated} updated, ${r.removed} removed)`))
+					.catch((e) => log(`knowledge sync: ${e instanceof Error ? e.message : e}`));
+				void sync();
+				watched.knowledgeTimer = setInterval(() => void sync(), config.knowledgeSyncSeconds * 1000);
+				watched.knowledgeTimer.unref();
+			}
 		}
 		return factory;
 	}
@@ -233,7 +260,8 @@ export class Factory {
 	}
 
 	/** Start the Sentry sync and the pickup loop once; after a restart the stored ones continue. */
-	private async ensureLoops(sentry: ReturnType<typeof createSentrySync> | null, pickup: ReturnType<typeof createPickup> | null, baseWatch: ReturnType<typeof createBaseWatch> | null = null) {
+	private async ensureLoops(sentry: ReturnType<typeof createSentrySync> | null, pickup: ReturnType<typeof createPickup> | null, baseWatch: ReturnType<typeof createBaseWatch> | null = null, triggers: ReturnType<typeof createTriggerSync> | null = null) {
+
 		await this.root.commit(async (tx) => {
 			const loops = await tx.doc(Loops);
 			const live = async (id: number | null) => id !== null && (await tx.task(id as TaskId))?.state.status !== "terminal";
@@ -241,6 +269,8 @@ export class Factory {
 			if (sentry !== null && !(await live(loops.sentry))) loops.sentry = await tx.createTask(sentry, null, background);
 			if (pickup !== null && !(await live(loops.pickup))) loops.pickup = await tx.createTask(pickup, null, background);
 			if (baseWatch !== null && !(await live(loops.baseWatch))) loops.baseWatch = await tx.createTask(baseWatch, null, background);
+			if (triggers !== null && !(await live(loops.triggers))) loops.triggers = await tx.createTask(triggers, null, background);
+
 		}, context);
 	}
 
@@ -249,7 +279,8 @@ export class Factory {
 		const ticketId = await this.deps.tracker.resolve(ref);
 		// A ticket the factory has not run yet must exist in the tracker: no row for a typo.
 		const known = await this.ticket(ticketId);
-		if (!known || known.created === 0) await this.deps.tracker.info(ticketId);
+		let info: Awaited<ReturnType<Tracker["info"]>> | null = null;
+		if (!known || known.created === 0) info = await this.deps.tracker.info(ticketId);
 		const input: PipelineInput = {
 			ticketId,
 			gate: options.gate ?? this.deps.config.specGate,
@@ -257,7 +288,7 @@ export class Factory {
 			fresh: options.fresh ?? false,
 		};
 		const Pipeline = this.Pipeline;
-		return this.root.commit(async (tx) => {
+		const result = await this.root.commit(async (tx) => {
 			const ticket = (await tx.doc(TicketDoc, ticketId, ticketId)) as Ticket;
 			if (ticket.taskId !== null && (await tx.task(ticket.taskId as TaskId))?.state.status !== "terminal") {
 				return { ticketId, taskId: ticket.taskId, started: false };
@@ -266,7 +297,13 @@ export class Factory {
 			const run = ticket.state === "in_review" ? { ...input, fresh: true } : input;
 			const taskId = await tx.createTask(Pipeline, run, { ownership: { kind: "conversation" }, background: true });
 			const autoApprove = options.autoApprove ?? false;
+			Object.assign(ticket, { taskId, state: "queued", phase: "queued", blocked: null, paused: null, gone: false, mode: input.build ? "build" : "full", autoApprove, pickModels: options.pickModels ?? false, modelsChosen: false, triageAutoAccept: options.yes === true || this.deps.config.triageAutoAccept });
 			Object.assign(ticket, { taskId, state: "queued", phase: "queued", blocked: null, paused: null, gone: false, mode: input.build ? "build" : "full", autoApprove, pickModels: options.pickModels ?? false, modelsChosen: false });
+			if (isGithubId(ticketId) && ticket.source?.kind !== "github") {
+				const repo = this.deps.config.githubIssues.repo;
+				ticket.source = { kind: "github", repo, number: githubNumber(ticketId), url: info?.url ?? `https://github.com/${repo}/issues/${githubNumber(ticketId)}` };
+			}
+
 			const gated = input.gate ? (autoApprove ? "spec, approved automatically" : "spec, then your approval") : "the whole pipeline";
 			const how = [input.build ? "build of the approved spec" : gated, run.fresh ? "fresh" : ""].filter(Boolean).join(", ");
 			addEvent(ticket, { kind: "run", phase: "start", text: `Run started: ${how}` });
@@ -278,6 +315,224 @@ export class Factory {
 			index.ids.unshift(ticketId);
 			return { ticketId, taskId, started: true };
 		}, context);
+		const startedTicket = await this.ticket(ticketId);
+		if (startedTicket !== undefined) await this.applyEventRules("issue.arrives", startedTicket);
+		return result;
+	}
+
+	/** Accept a READY triage report: the spec starts (it does not approve the plan). */
+	async acceptTriage(ref: string, by = "you"): Promise<Ticket> {
+		const ticketId = await this.deps.tracker.resolve(ref);
+		const ticket = await this.ticket(ticketId);
+		if (ticket === undefined) throw new Error(`the factory has not seen ticket ${ref}`);
+		if (ticket.triage?.status !== "READY") throw new Error(`ticket ${ticketId} has no READY triage report to accept`);
+		await this.edit(ticketId, (t) => {
+			if (t.triage === null || t.triage === undefined) return;
+			t.triage = { ...t.triage, accepted: { at: Date.now(), by } };
+			addEvent(t, { kind: "triage", text: `Triage accepted by ${by}${t.type ? ` (${t.type})` : ""}: the spec starts` });
+		});
+		this.wake(ticketId);
+		return (await this.ticket(ticketId))!;
+	}
+
+	/** Log and apply any lifecycle event rules matching this event (the default definition has none). */
+	async applyEventRules(event: EventKind, ticket: Ticket, extra: RuleContext = {}) {
+		const context: RuleContext = {
+			source: ticket.source?.kind ?? "clickup",
+			type: ticket.type ?? null,
+			phase: ticket.phase,
+			family: ticket.route?.family ?? null,
+			consequence: ticket.route?.consequence ?? null,
+			complexity: ticket.route?.complexity ?? null,
+			...extra,
+		};
+		const decisions = evaluateRules(this.deps.config.lifecycle, event, context);
+		for (const decision of decisions) {
+			await this.edit(ticket.id, (t) => {
+				addEvent(t, { kind: "rule", text: decision.text });
+				const action = decision.rule.action;
+				if (action.type === "notify" && action.message) addEvent(t, { kind: "rule", level: "warn", text: action.message });
+				if (action.type === "move" && action.phase) addEvent(t, { kind: "rule", text: `Rule action: move card to ${action.phase}` });
+				if (action.type === "start" && action.gate !== undefined) t.autoApprove = action.gate === false;
+			});
+			if (decision.rule.action.type === "accept" && ticket.triage?.status === "READY") {
+				await this.acceptTriage(ticket.id, `rule ${decision.name}`).catch((e) => this.deps.log?.(`rule accept: ${e instanceof Error ? e.message : e}`));
+			}
+		}
+		return decisions;
+	}
+
+	/** Run one scheduled trigger now (CLI, dashboard Run now, or the durable trigger loop). */
+	async runTrigger(name: string, by = "trigger"): Promise<{ ticketId: string; url: string }> {
+		const trigger = this.deps.config.triggers.triggers.find((t) => t.name === name);
+		if (trigger === undefined) throw new Error(`no trigger "${name}" in ${this.deps.config.triggers.file || "TRIGGERS_FILE"}`);
+		const now = Date.now();
+		const day = dayKey(now);
+		const state = (await this.harness.snapshot(TriggersDoc, context))?.runs[name];
+		const count = state?.day === day ? state.count : 0;
+		if (count >= trigger.maxPerDay) throw new Error(`trigger ${name} already reached maxPerDay=${trigger.maxPerDay} for ${day}`);
+		const title = `[${name}] ${trigger.kind} sweep ${day}`;
+		const markdown = [
+			`# Trigger: ${name}`, "",
+			`Kind: ${trigger.kind}`, `Day: ${day}`, "",
+			trigger.prompt, "",
+			...(trigger.skills.length > 0 ? [`Skills: ${trigger.skills.join(", ")}`, ""] : []),
+			...(trigger.repo ? [`Repo: ${trigger.repo}`, ""] : []),
+			...(trigger.base ? [`Base: ${trigger.base}`, ""] : []),
+		].join("\n");
+		const list = this.deps.config.clickup.listId || this.deps.config.clickup.sentryListId;
+		const created = await this.deps.tracker.create(list, title, markdown, ["trigger", name]);
+		const ticketId = await this.deps.tracker.resolve(created.id).catch(() => created.id);
+		await this.root.commit(async (tx) => {
+			const ticket = (await tx.doc(TicketDoc, ticketId, ticketId)) as Ticket;
+			Object.assign(ticket, {
+				id: ticketId, cid: ticketId, title, url: created.url, mode: "full", state: "queued", phase: "queued",
+				type: trigger.kind, trigger: { name, kind: trigger.kind, budgetUsd: trigger.budgetUsd, hash: triggerPromptHash(trigger), skipGate: trigger.skipGate },
+				budgetUsd: trigger.budgetUsd > 0 ? trigger.budgetUsd : ticket.budgetUsd,
+				created: ticket.created || now, updated: now,
+			});
+			addEvent(ticket, { kind: "run", phase: "start", text: `Trigger ${name} started (${by}, ${trigger.kind})` });
+			const index = await tx.doc(TicketIndex);
+			if (!index.ids.includes(ticketId)) index.ids.unshift(ticketId);
+		}, context);
+		await this.start(ticketId, { gate: !trigger.skipGate, build: false, fresh: false });
+		const prev = (await this.harness.snapshot(TriggersDoc, context))?.runs[name];
+		await this.root.commit(async (tx) => {
+			const doc = await tx.doc(TriggersDoc);
+			const before = prev?.day === day ? prev : undefined;
+			const slotDate = new Date(now);
+			const slot = `${slotDate.getFullYear()}-${slotDate.getMonth() + 1}-${slotDate.getDate()} ${slotDate.getHours()}:${slotDate.getMinutes()}`;
+			doc.runs[name] = {
+				lastRunAt: now, lastSlot: slot, day,
+				count: (before?.count ?? 0) + 1,
+				ticketIds: [...(before?.ticketIds ?? []), ticketId],
+				lastResult: `started ${ticketId}`, lastError: null,
+			};
+		}, context);
+		return { ticketId, url: created.url };
+	}
+
+	/** One pass of the durable trigger loop: run every enabled trigger that is due and under its day cap. */
+	async triggerTick(): Promise<void> {
+		const now = Date.now();
+		const day = dayKey(now);
+		const triggers = this.deps.config.triggers.triggers.filter((t) => t.enabled);
+		for (const trigger of triggers) {
+			const doc = await this.harness.snapshot(TriggersDoc, context);
+			const state = doc?.runs[trigger.name];
+			if (!triggerDue(trigger, state, now)) continue;
+			const count = state?.day === day ? state.count : 0;
+			const slotDate = new Date(now);
+			const slot = `${slotDate.getFullYear()}-${slotDate.getMonth() + 1}-${slotDate.getDate()} ${slotDate.getHours()}:${slotDate.getMinutes()}`;
+			if (count >= trigger.maxPerDay) {
+				await this.root.commit(async (tx) => {
+					const doc = await tx.doc(TriggersDoc);
+					const current = doc.runs[trigger.name];
+					doc.runs[trigger.name] = { lastRunAt: current?.lastRunAt ?? 0, lastSlot: slot, day, count, ticketIds: current?.ticketIds ?? [], lastResult: `capped at ${trigger.maxPerDay} per day`, lastError: null };
+				}, context);
+				continue;
+			}
+			try {
+				await this.runTrigger(trigger.name, "schedule");
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				this.deps.log?.(`trigger ${trigger.name} failed: ${message}`);
+				await this.root.commit(async (tx) => {
+					const doc = await tx.doc(TriggersDoc);
+					const current = doc.runs[trigger.name];
+					doc.runs[trigger.name] = { lastRunAt: now, lastSlot: slot, day, count, ticketIds: current?.ticketIds ?? [], lastResult: current?.lastResult ?? "", lastError: message };
+				}, context);
+			}
+		}
+	}
+
+	/** Read-only lifecycle view for the dashboard and ff doctor. */
+	async lifecycleView() {
+		const config = this.deps.config;
+		const doc = await this.harness.snapshot(TriggersDoc, context);
+		const stateOf = (name: string): TriggerRunState | null => doc?.runs[name] ?? null;
+		return {
+			source: config.lifecycle.source,
+			phases: config.lifecycle.phases,
+			outcomes: config.lifecycle.outcomes,
+			rules: config.lifecycle.rules,
+			triage: { enabled: config.triage, autoAccept: config.triageAutoAccept },
+			triggers: config.triggers.triggers.map((t: Trigger) => ({ ...t, state: stateOf(t.name) })),
+		};
+	}
+
+	/**
+	 * A prompt ticket from the dashboard: text, optional title and attachments. The ticket runs
+	 * factory-local (LOCAL-<n>); with createClickUp on, a ClickUp ticket is created as a mirror.
+	 */
+	async startPrompt(
+		input: {
+			text: string;
+			title?: string;
+			attachments?: readonly { name: string; mime?: string; contentBase64?: string; content?: string }[];
+			createClickUp?: boolean;
+			requester?: string;
+		},
+		options: StartOptions = {},
+	): Promise<{ ticketId: string; taskId: number; started: boolean }> {
+		const { config } = this.deps;
+		const text = input.text.trim();
+		if (text === "") throw new Error("prompt text is required");
+		if (text.length > 20_000) throw new Error("prompt text is too long (20,000 characters max)");
+		const ids = (await this.tickets()).map((t) => Number(/^LOCAL-(\d+)$/.exec(t.id)?.[1] ?? 0));
+		const id = localIdOf(Math.max(0, ...ids) + 1);
+		const run = join(config.runsDir, id);
+		await mkdir(join(run, "attachments"), { recursive: true });
+		const title = (input.title ?? "").trim() || text.split("\n")[0]!.trim().slice(0, 80) || "Prompt ticket";
+		const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|bmp|svg)$/i;
+		const TEXT_EXT = /\.(?:txt|md|markdown|json|csv|log|ya?ml|xml|html?)$/i;
+		const attachments: TicketAttachment[] = [];
+		const seen = new Set<string>();
+		let total = 0;
+		for (const [index, raw] of (input.attachments ?? []).entries()) {
+			let name = (raw.name ?? "").replace(/^.*[\\/]/, "").replace(/[^A-Za-z0-9._-]+/g, "_");
+			if (name === "" || name === "." || name === "..") name = `attachment-${index + 1}`;
+			const base = name;
+			for (let n = 2; seen.has(name); n++) name = `${base}-${n}`;
+			seen.add(name);
+			const data = typeof raw.contentBase64 === "string" ? Buffer.from(raw.contentBase64, "base64") : Buffer.from(raw.content ?? "", "utf8");
+			total += data.byteLength;
+			if (data.byteLength > 8 * 1024 * 1024 || total > 8 * 1024 * 1024) throw new Error("attachments are too large (8 MiB total max)");
+			const mime = (raw.mime ?? "").trim();
+			const kind: TicketAttachment["kind"] = mime.startsWith("image/") || IMAGE_EXT.test(name) ? "image" : mime.startsWith("text/") || TEXT_EXT.test(name) ? "text" : "file";
+			await writeFile(join(run, "attachments", name), data);
+			attachments.push({ name, path: `attachments/${name}`, kind, ...(mime !== "" ? { mime } : {}), size: data.byteLength });
+		}
+		const requester = (input.requester ?? "").trim() || config.clickup.userId || "";
+		const prompt: LocalPrompt = { id, title, text, requester, attachments, created: Date.now(), status: "to do" };
+		let mirror: { id: string; url: string } | null = null;
+		if (input.createClickUp === true) {
+			const markdown = [`# ${title}`, "", text, "", ...attachments.map((a) => `- Attachment: ${a.name} (${a.kind}, ${a.size} bytes)`), ""].join("\n");
+			const list = config.clickup.sentryListId || config.clickup.listId;
+			mirror = await this.deps.tracker.create(list, title, markdown, ["prompt"]);
+			Object.assign(prompt, { clickupId: mirror.id, clickupUrl: mirror.url });
+		}
+		await writeLocalPrompt(config, prompt);
+		await this.root.commit(async (tx) => {
+			const ticket = (await tx.doc(TicketDoc, id, id)) as Ticket;
+			Object.assign(ticket, {
+				id, cid: id, title, url: `local://${id}`, mode: "full", state: "queued", phase: "queued",
+				source: { kind: "prompt", ...(requester ? { requester } : {}), ...(mirror ? { clickupId: mirror.id, clickupUrl: mirror.url } : {}) },
+				attachments, requester, created: Date.now(), updated: Date.now(),
+			});
+			if (mirror) addEvent(ticket, { kind: "tracker", text: `Also created ClickUp ticket: ${mirror.url}` });
+			const index = await tx.doc(TicketIndex);
+			if (!index.ids.includes(id)) index.ids.unshift(id);
+		}, context);
+		return this.start(id, options);
+	}
+
+	/** Open GitHub issues for intake, each with the factory ticket that already runs it (or null). */
+	async githubIssues(mine = false): Promise<(Awaited<ReturnType<NonNullable<Tracker["githubIssues"]>>>[number] & { factory: Ticket | null })[]> {
+		const list = (await this.deps.tracker.githubIssues?.(mine)) ?? [];
+		const out = [];
+		for (const issue of list) out.push({ ...issue, factory: (await this.ticket(issue.id)) ?? null });
+		return out;
 	}
 
 	/** Approve the spec of a ticket waiting at the gate. A note goes to the coder (and to the ticket). */
@@ -325,7 +580,7 @@ export class Factory {
 		const catalog = [];
 		for (const m of models.getModels()) {
 			if (!login.has(m.provider)) login.set(m.provider, (await models.getAuth(m.provider)) !== undefined);
-			catalog.push({ id: `${m.provider}/${m.id}`, name: m.name, login: login.get(m.provider)! });
+			catalog.push({ id: `${m.provider}/${m.id}`, name: m.name, login: login.get(m.provider)!, images: Array.isArray(m.input) && m.input.includes("image") });
 		}
 		return { lanes: lanes.lanes, aliases: lanes.aliases, roles: roles(lanes), catalog };
 	}
@@ -440,6 +695,7 @@ export class Factory {
 		if (worktree !== null) await this.removeTicketTrees(worktree);
 		const name = ticket ? containerName(config, ticket.cid) : null;
 		if (name !== null) await removeContainer(name);
+		if (ticket !== undefined) await removeEgress(config, ticket.cid);
 		await this.root.commit(async (tx) => {
 			releaseClaims(tx, await tx.doc(ClaimsDoc), ticketId);
 			const index = await tx.doc(TicketIndex);
@@ -541,6 +797,15 @@ export class Factory {
 				addEvent(t, { kind: "lesson", text: feedback.state === "OPEN" ? "PR still open: human feedback is not read yet" : `Human feedback read from the ${feedback.state} PR: ${comments.length === 0 ? "no comments" : `${comments.length} comment(s)`}${reworked ? ", and people changed the branch after the factory" : ""}` });
 			});
 			for (const comment of comments) await learn(config.stateDir, `Human review: ${comment}`, ticket.cid);
+			if (feedback.state === "MERGED" || feedback.state === "CLOSED") {
+				const current = await this.ticket(ticket.id);
+				if (current !== undefined) await this.applyEventRules(feedback.state === "MERGED" ? "pr.merged" : "pr.closed", current, { labels: [], assignee: null });
+			}
+			if (feedback.state === "MERGED" && ticket.source?.kind === "github" && config.githubIssues.closeOnMerge && this.deps.tracker.closeIssue !== undefined) {
+				const failed = await this.deps.tracker.closeIssue(ticket.id).then(() => null, (e: unknown) => (e instanceof Error ? e.message : String(e)));
+				await this.edit(ticket.id, (t) => addEvent(t, failed === null ? { kind: "tracker", text: `Closed GitHub issue ${ticket.id} on merge` } : { kind: "tracker", level: "warn", text: `Could not close GitHub issue ${ticket.id}: ${failed}` }));
+
+			}
 		}
 	}
 
@@ -980,8 +1245,10 @@ export class Factory {
 			if (pr === "MERGED" && (await git(this.deps.config.repo, "branch", "-q", "-D", ticket.branch)).code === 0) why += ", local branch deleted";
 			const name = containerName(this.deps.config, ticket.cid);
 			if (name !== null) await removeContainer(name);
+			await removeEgress(this.deps.config, ticket.cid);
 			done.push(`removed worktree ${ticket.cid} (${why})`);
 		}
+		done.push(...(await gcWarm(this.deps.config, days)));
 		await git(this.deps.config.repo, "worktree", "prune");
 		await git(this.deps.config.repo, "gc", "--auto", "--quiet");
 		return done;
@@ -990,7 +1257,9 @@ export class Factory {
 	async close(): Promise<void> {
 		if (this.budgetTimer !== null) clearInterval(this.budgetTimer);
 		if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
-		if (this.feedbackTimer !== null) clearInterval(this.feedbackTimer);		await this.harness.close(context);
+		if (this.feedbackTimer !== null) clearInterval(this.feedbackTimer);
+		if (this.knowledgeTimer !== null) clearInterval(this.knowledgeTimer);
+		await this.harness.close(context);
 		await this.throttle.flush();
 		if (this.lock !== null) await rm(this.lock, { force: true });
 	}
@@ -1059,6 +1328,34 @@ function createBaseWatch(config: Config, log: (line: string) => void, tick: () =
 				if (error !== null) log(`base watch: ${error}`);
 				const until = Date.now() + config.baseWatchSeconds * 1000;
 				await runtime.commit(() => ({ status: "running", checkpoint: { phase: "wait", until, n: task.state.checkpoint.n + 1 } }), ctx);
+			},
+		},
+		abort: (_task, runtime, ctx) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx),
+	});
+}
+
+/** The durable scheduled-trigger loop (like the Sentry loop): the next wake time is in the checkpoint. */
+function createTriggerSync(config: Config, log: (line: string) => void, tick: () => Promise<void>) {
+	const intervals = config.triggers.triggers.filter((t) => t.enabled && t.intervalSeconds > 0).map((t) => t.intervalSeconds * 1000);
+	const every = Math.max(1000, Math.min(30_000, ...intervals));
+	return defineTask<null, { phase: "poll"; n: number } | { phase: "wait"; n: number; until: number }, null>({
+		name: "factory.triggers",
+		version: 1,
+		initial: () => ({ phase: "poll", n: 0 }),
+		phases: {
+			poll: async (task, runtime, ctx) => {
+				const error = await tick().then(() => null, (e) => (e instanceof Error ? e.message : String(e)));
+				if (error !== null) log(`triggers: ${error}`);
+				const until = Date.now() + every;
+				await runtime.commit(() => ({ status: "running", checkpoint: { phase: "wait", n: task.state.checkpoint.n + 1, until } }), ctx);
+			},
+			wait: async (task, runtime, ctx) => {
+				await new Promise<void>((resolve) => {
+					const timer = setTimeout(resolve, Math.max(0, task.state.checkpoint.until - Date.now()));
+					runtime.signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+				});
+				if (runtime.signal.aborted) return;
+				await runtime.commit(() => ({ status: "running", checkpoint: { phase: "poll", n: task.state.checkpoint.n } }), ctx);
 			},
 		},
 		abort: (_task, runtime, ctx) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx),

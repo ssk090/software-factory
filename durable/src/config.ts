@@ -1,9 +1,15 @@
 // The factory's settings, read from the environment. bin/ff sources config.env (the one file for
 // settings and secrets, as before) before it starts node, so shell syntax in it keeps working.
+import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type BackendRepo, parseBackends } from "./backends.ts";
+import { loadLifecycle, phaseDef, type Lifecycle } from "./lifecycle.ts";
+import { type EgressConfig, parseEgressConfig } from "./egress.ts";
+import { loadMcpConfig, type McpConfig } from "./mcp.ts";
+
 import { type CatalogRepo, loadRepoCatalog } from "./repos.ts";
+import { loadTriggers, type TriggersConfig } from "./triggers.ts";
 
 export type Statuses = {
 	readonly todo: string;
@@ -40,6 +46,23 @@ export type Config = {
 	readonly graphContext: boolean;
 	/** CODE_REVIEW_GRAPH_CMD: the code-review-graph executable (default: on PATH). */
 	readonly graphCommand: string;
+	/** Lifecycle definition: phases, autonomy conditions, outcomes and event rules. */
+	readonly lifecycle: Lifecycle;
+	/** Scheduled triggers (TRIGGERS_FILE). */
+	readonly triggers: TriggersConfig;
+	/** Optional triage phase before spec (TRIAGE=1 or enabled in the lifecycle definition). */
+	readonly triage: boolean;
+	/** Auto-accept a READY triage report without waiting for a person. */
+	readonly triageAutoAccept: boolean;
+	/** CONTEXT7=1: agents may call the host-side docs_search tool for current library docs. */
+	readonly context7: boolean;
+	/** CONTEXT7_API_KEY: stays on the factory host, never in a sandbox. */
+	readonly context7Key: string;
+	/** Queries allowed per ticket (default 5). */
+	readonly context7MaxQueries: number;
+	/** Context7 Search endpoint (CONTEXT7_URL, tests point it at a fake server). */
+	readonly context7Url: string;
+
 	readonly backendBase: string;
 	/** Run in each changed backend repo before its push (empty: none). */
 	readonly backendVerifyCmd: string;
@@ -72,11 +95,23 @@ export type Config = {
 	readonly skillsPath: readonly string[];
 	readonly repoSkillDirs: readonly string[];
 	readonly sandbox: "docker" | "none";
+	/** Network egress policy for ticket containers (SANDBOX_NETWORK, SANDBOX_ALLOWED_DOMAINS). */
+	readonly egress: EgressConfig;
 	readonly sandboxImage: string;
 	readonly sandboxArgs: readonly string[];
 	readonly cacheVolume: string;
+	/** WARM_SETUP=1: run SETUP_CMD once for the base commit and seed new ticket worktrees from it. */
+	readonly warmSetup: boolean;
 	/** Where the codebase indexes live (state/index, inside the data folder every sandbox sees). */
 	readonly indexDir: string;
+	/** KNOWLEDGE_DIR: a folder or repo docs directory mirrored into the knowledge base. */
+	readonly knowledgeDir: string;
+	/** KNOWLEDGE_AUTO=0: no background folder sync. */
+	readonly knowledgeAuto: boolean;
+	/** Seconds between knowledge folder syncs. */
+	readonly knowledgeSyncSeconds: number;
+	/** MCP connectors (MCP=1, MCP_SERVERS_FILE): allowlisted read-only external context. */
+	readonly mcp: McpConfig;
 	/** INDEX_AUTO=0: never refresh indexes in the background (the commands still work). */
 	readonly indexAuto: boolean;
 	readonly gcDays: number;
@@ -91,6 +126,17 @@ export type Config = {
 		readonly idPrefix: string;
 		/** Where tickets made from Sentry issues go. */
 		readonly sentryListId: string;
+	};
+	readonly githubIssues: {
+		/** owner/name: GITHUB_ISSUES_REPO, else GH_REPO, else the origin remote when it is on GitHub. */
+		readonly repo: string;
+		readonly label: string;
+		readonly assignee: string;
+		readonly pollSeconds: number;
+		readonly writeComments: boolean;
+		/** Label added when a run reaches review (empty: no status label). */
+		readonly statusLabel: string;
+		readonly closeOnMerge: boolean;
 	};
 	readonly sentry: {
 		readonly token: string;
@@ -132,14 +178,39 @@ const flag = (value: string | undefined, fallback: boolean): boolean =>
 const list = (value: string | undefined, separator: string | RegExp): string[] =>
 	(value ?? "").split(separator).map((part) => part.trim()).filter((part) => part !== "");
 
+const githubRepoFromUrl = (url: string): string => {
+	const match = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(url.trim());
+	return match?.[1] ?? "";
+};
+const originGithubRepo = (repo: string): string => {
+	try {
+		return githubRepoFromUrl(execFileSync("git", ["-C", repo, "remote", "get-url", "origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
+	} catch {
+		return "";
+	}
+};
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(import.meta.dirname, "..", "..")): Config {
 	const dataDir = resolve(env.DATA_DIR || here);
+	const repo = resolve(env.REPO || process.cwd());
 	const home = homedir();
 	const sandbox = (env.SANDBOX || "docker").trim();
 	if (sandbox !== "docker" && sandbox !== "none") throw new Error(`SANDBOX must be docker or none, got ${sandbox}`);
+	const egress = parseEgressConfig(env, sandbox);
 	const reposDir = resolve(env.REPOS_DIR || join(home, "Documents/work"));
 	const reposFile = (env.REPOS_FILE ?? "").trim();
+	const lifecycle = loadLifecycle(env.LIFECYCLE_FILE, here);
+	const triggers = loadTriggers(env);
+	const context7Url = (env.CONTEXT7_URL || "https://context7.com/api/v3/search").trim();
+	try {
+		new URL(context7Url);
+	} catch {
+		throw new Error(`CONTEXT7_URL=${context7Url} is not a URL`);
+	}
+
 	const repos = reposFile === "" ? [] : loadRepoCatalog(resolve(here, reposFile), reposDir);
+	const githubRepo = (env.GITHUB_ISSUES_REPO || env.GH_REPO || "").trim() || originGithubRepo(repo);
+	if (githubRepo !== "" && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(githubRepo)) throw new Error(`GITHUB_ISSUES_REPO=${githubRepo} must be owner/name`);
 	const clickup = {
 		token: env.CLICKUP_TOKEN ?? "",
 		teamId: env.CLICKUP_TEAM_ID ?? "",
@@ -157,7 +228,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		stateDir: join(dataDir, "state"),
 		runsDir: join(dataDir, "runs"),
 		treesDir: join(dataDir, "worktrees"),
-		repo: resolve(env.REPO || process.cwd()),
+		repo,
 		originUrl: (env.ORIGIN_URL ?? "").trim(),
 		base: env.BASE || "develop",
 		setupCmd: env.SETUP_CMD ?? "",
@@ -171,6 +242,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		reposFile: reposFile === "" ? "" : resolve(here, reposFile),
 		graphContext: flag(env.GRAPH_CONTEXT, false),
 		graphCommand: (env.CODE_REVIEW_GRAPH_CMD || "code-review-graph").trim(),
+		lifecycle,
+		triggers,
+		triage: flag(env.TRIAGE, false) || phaseDef(lifecycle, "triage")?.enabled === true,
+		triageAutoAccept: flag(env.TRIAGE_AUTO_ACCEPT, false),
+		context7: flag(env.CONTEXT7, false),
+		context7Key: env.CONTEXT7_API_KEY ?? "",
+		context7MaxQueries: Math.max(0, Math.floor(num(env.CONTEXT7_MAX_QUERIES, 5, "CONTEXT7_MAX_QUERIES"))),
+		context7Url,
+
 		backendBase: env.BACKEND_BASE || "develop",
 		backendVerifyCmd: env.BACKEND_VERIFY_CMD ?? "",
 		statuses: {
@@ -214,13 +294,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 			/\s+/,
 		),
 		sandbox,
+		egress,
 		sandboxImage: env.SANDBOX_IMAGE || "software-factory",
 		sandboxArgs: list(env.SANDBOX_ARGS, /\s+/),
 		cacheVolume: env.CACHE_VOLUME ?? "factory-cache",
+		warmSetup: flag(env.WARM_SETUP, false),
 		indexDir: resolve(env.INDEX_DIR || join(dataDir, "state", "index")),
 		indexAuto: flag(env.INDEX_AUTO, true),
+		knowledgeDir: (env.KNOWLEDGE_DIR ?? "").trim() === "" ? "" : resolve(here, (env.KNOWLEDGE_DIR ?? "").trim()),
+		knowledgeAuto: flag(env.KNOWLEDGE_AUTO, true),
+		knowledgeSyncSeconds: Math.max(60, num(env.KNOWLEDGE_SYNC_INTERVAL, 300, "KNOWLEDGE_SYNC_INTERVAL")),
+		mcp: loadMcpConfig(env),
 		gcDays: num(env.GC_DAYS, 14, "GC_DAYS"),
 		clickup,
+		githubIssues: {
+			repo: githubRepo,
+			label: (env.GITHUB_ISSUES_LABEL ?? "").trim(),
+			assignee: (env.GITHUB_ISSUES_ASSIGNEE ?? "").trim(),
+			pollSeconds: Math.max(60, num(env.GITHUB_ISSUES_POLL_INTERVAL, 900, "GITHUB_ISSUES_POLL_INTERVAL")),
+			writeComments: flag(env.GITHUB_ISSUES_COMMENTS, false),
+			statusLabel: (env.GITHUB_ISSUES_STATUS_LABEL ?? "").trim(),
+			closeOnMerge: flag(env.GITHUB_ISSUES_CLOSE_ON_MERGE, false),
+		},
 		sentry: {
 			token: env.SENTRY_AUTH_TOKEN ?? "",
 			org: env.SENTRY_ORG ?? "",

@@ -31,4 +31,6 @@ Write RUN_DIR/judge.json, valid JSON only, exactly this shape:
   "prompt_suggestions": [{"agent": "code", "problem": "...", "suggestion": "..."}]
 }
 
+The factory validates judge.json against its schema: score and summary are required, the list fields default to empty arrays. An invalid judge.json is skipped as best effort and never blocks the ticket.
+
 Reply with one short line when done.
