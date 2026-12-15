@@ -19,7 +19,11 @@ export interface GitHost {
 	state(worktree: string, branch: string): Promise<"MERGED" | "CLOSED" | "OPEN" | null>;
 	/** The PR's state and the review and comment bodies (what people said), or null. */
 	feedback(worktree: string, pr: string): Promise<{ state: "MERGED" | "CLOSED" | "OPEN"; comments: string[]; head: string | null } | null>;
+	/** Open PRs for the integrator, oldest first, filtered by label and (optionally) drafts. */
+	listOpen?(cwd: string, options?: { label?: string; includeDrafts?: boolean }): Promise<OpenPull[]>;
 }
+
+export type OpenPull = { number: number; url: string; branch: string; base: string; title: string; draft: boolean; createdAt: string };
 
 async function gh(cwd: string, args: string[], input?: string): Promise<string> {
 	const r = await run("gh", args, { cwd, input, timeoutMs: 120_000 });
@@ -71,6 +75,21 @@ export class GitHubCli implements GitHost {
 		const r = await run("gh", ["pr", "view", branch, "--json", "state", "-q", ".state"], { cwd: worktree, timeoutMs: 120_000 });
 		const s = r.stdout.trim();
 		return r.code === 0 && (s === "MERGED" || s === "CLOSED" || s === "OPEN") ? s : null;
+	}
+	async listOpen(cwd: string, options: { label?: string; includeDrafts?: boolean } = {}): Promise<OpenPull[]> {
+		const args = ["pr", "list", "--state", "open", "--limit", "100", "--json", "number,url,headRefName,baseRefName,isDraft,createdAt,title"];
+		if (options.label) args.push("--label", options.label);
+		const out = await gh(cwd, args);
+		let rows: { number: number; url: string; headRefName: string; baseRefName: string; isDraft?: boolean; createdAt?: string; title?: string }[];
+		try {
+			rows = JSON.parse(out === "" ? "[]" : out) as typeof rows;
+		} catch {
+			throw new Error("gh pr list returned invalid JSON");
+		}
+		return rows
+			.filter((row) => options.includeDrafts === true || row.isDraft !== true)
+			.map((row) => ({ number: row.number, url: row.url, branch: row.headRefName, base: row.baseRefName, title: row.title ?? `PR #${row.number}`, draft: row.isDraft === true, createdAt: row.createdAt ?? "" }))
+			.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.number - b.number);
 	}
 	async feedback(worktree: string, pr: string) {
 		const r = await run("gh", ["pr", "view", pr, "--json", "state,comments,reviews,headRefOid"], { cwd: worktree, timeoutMs: 120_000 });

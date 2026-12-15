@@ -25,6 +25,7 @@ conversation when the factory runs again.
 | fixer | `fix.md` | latest review | commits, `fix-notes.md`, `fix-report.json` |
 | coordinator | `coordinate.md` | `failure-N.md` (a failed check, a refused push, a secret the scan found), spec, plan, tests | a fix on the branch, `repair-N.md` (ends with LESSON:), or `blocked.md` |
 | judge | `judge.md` | everything, plus the real diff | `judge.json`: criteria met, hallucinations, score, prompt fixes |
+| integrator (`ff integrate`) | `integrate.md` | conflicted integration worktree, both sides' commits | resolved conflicts and the merge commit (or a clean code fix), never a push |
 
 ## Typed handoffs
 

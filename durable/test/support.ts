@@ -142,6 +142,13 @@ export class FakeGitHost implements GitHost {
 	async state() {
 		return null;
 	}
+	/** Open PRs the integrator sees (`listOpen`), and the calls it made. */
+	openPrs: { number: number; url: string; branch: string; base: string; title: string; draft: boolean; createdAt: string }[] = [];
+	readonly openLog: { label?: string; includeDrafts?: boolean }[] = [];
+	async listOpen(_cwd: string, options: { label?: string; includeDrafts?: boolean } = {}) {
+		this.openLog.push(options);
+		return this.openPrs.filter((pr) => options.includeDrafts === true || !pr.draft);
+	}
 	/** PR feedback per URL, and the calls to feedback(). */
 	readonly prFeedback = new Map<string, { state: "MERGED" | "CLOSED" | "OPEN"; comments: string[]; head?: string }>();
 	readonly feedbackLog: string[] = [];
@@ -154,7 +161,7 @@ export class FakeGitHost implements GitHost {
 
 export const lanes: Lanes = {
 	lanes: { spec: ["faux/faux-1"], code: ["faux/faux-1"], review: ["faux/other-1"], judge: ["faux/other-1"] },
-	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review", triage: "review" },
+	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review", integrate: "code", triage: "review" },
 };
 
 const text = (message: Message | undefined) =>
@@ -199,7 +206,8 @@ export type Behaviour = {
 
 	/** Raw content of judge.json (a test of the judge's parser). */
 	judgeRaw?: string;
-
+	/** Bash the integrator conflict agent runs (to resolve the merge and commit). */
+	integrator?: string;
 	/** The triage agent's status (NEEDS_INPUT adds a blocking question). */
 	triageStatus?: "READY" | "NEEDS_INPUT";
 	/** The triage agent's reported type (default feature). */
@@ -212,7 +220,6 @@ export type Behaviour = {
 	badHandoffStubborn?: boolean;
 	/** Old runs: no sidecar for roles that had only Markdown reports (code and fix still write theirs). */
 	legacyReports?: boolean;
-
 };
 
 /**
@@ -359,6 +366,9 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			const verdict = round === 1 ? 'P1 x\nVERDICT: FIX\n' : 'VERDICT: PASS\n';
 			return bash(`${behaviour.reviewBash ? `${behaviour.reviewBash}; ` : ""}printf '%s' '${inline}' > ${run}/review-${round}.comments.json && printf '${verdict}' > ${run}/review-${round}.md && ${report}true`);		}
 		if (prompt.includes("# Agent: fixer")) return bash(`echo fix >> file.txt && git commit -qam "fix" && ${sidecar("fix")}true`);
+		if (prompt.includes("# Agent: integrate")) {
+			return bash(behaviour.integrator ?? "git add -A && git commit --no-edit");
+		}
 		if (prompt.includes("# Agent: judge")) {
 			if (behaviour.judgeRaw !== undefined) return write(`${run}/judge.json`, behaviour.judgeRaw);
 			return write(`${run}/judge.json`, JSON.stringify({ score: 4, summary: "done", criteria: [{ id: "AC-1", text: "it works", status: "met", evidence: "ac1.test" }], spec_gaps: [], hallucinations: [], out_of_scope: [], prompt_suggestions: [{ agent: "code", problem: "thin tests", suggestion: "run the full suite before you commit" }] }));
