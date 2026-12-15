@@ -19,6 +19,7 @@ conversation when the factory runs again.
 | coder | `code.md` | spec, plan, tests, comments | commits that make the tests pass, or `blocked.md`; `code-report.json` |
 | docs writer | `docs.md` (optional) | diff, spec | docs commits, `docs.md`, `docs-report.json` |
 
+
 | PR summary writer | `pr-summary.md` | commits, diff, spec, reviews | `pr-title.txt`, `pr-body.md` |
 | code reviewer | `review.md` | diff, spec, earlier reviews | `review-N.md` (ends with VERDICT: PASS or FIX), `review-N.comments.json`, `review-report.json` |
 | runtime checker | `runtime.md` | diff, spec, plan | `runtime.md` (ends with VERDICT: PASS or FAIL). Only with RUNTIME_CHECK=1 and a UI change |

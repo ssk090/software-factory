@@ -9,6 +9,7 @@ import { type EgressConfig, parseEgressConfig } from "./egress.ts";
 import { loadMcpConfig, type McpConfig } from "./mcp.ts";
 
 import { type CatalogRepo, loadRepoCatalog } from "./repos.ts";
+import { loadTiers, type Tiers } from "./router.ts";
 import { loadTriggers, type TriggersConfig } from "./triggers.ts";
 
 export type Statuses = {
@@ -72,6 +73,14 @@ export type Config = {
 	/** A judge score below this keeps the PR a draft (JUDGE_MIN_SCORE, 0: no score gate). */
 	readonly judgeMinScore: number;
 	readonly maxParallel: number;
+	/** Router tiers and task types (durable/tiers.json or TIERS_FILE). */
+	readonly tiers: Tiers;
+	/** Per-ticket budget in USD (TICKET_BUDGET_USD; 0 = none); per-ticket override wins. */
+	readonly ticketBudgetUsd: number;
+	/** Sub-agent task graph mode: off, auto (complex tickets) or always. */
+	readonly subagents: "off" | "auto" | "always";
+	/** Parallel review lenses (REVIEW_LENSES); empty or one = the single reviewer. */
+	readonly reviewLenses: readonly string[];
 	/** Cross-ticket file claims policy: wait (default) or warn. */
 	readonly claimsMode: "wait" | "warn";
 	/** Watch origin/BASE for new commits and revalidate open tickets. */
@@ -265,6 +274,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		maxReviewRounds: Math.max(1, num(env.MAX_REVIEW_ROUNDS, 2, "MAX_REVIEW_ROUNDS")),
 		judgeMinScore: num(env.JUDGE_MIN_SCORE, 3, "JUDGE_MIN_SCORE"),
 		maxParallel: Math.max(1, num(env.MAX_PARALLEL, 1, "MAX_PARALLEL")),
+		tiers: loadTiers(env.TIERS_FILE, here, env),
+		ticketBudgetUsd: num(env.TICKET_BUDGET_USD, 0, "TICKET_BUDGET_USD"),
+		subagents: (() => {
+			const mode = (env.SUBAGENTS ?? "off").trim().toLowerCase();
+			if (mode !== "off" && mode !== "auto" && mode !== "always") throw new Error(`SUBAGENTS must be off, auto or always, got ${mode}`);
+			return mode as "off" | "auto" | "always";
+		})(),
+		reviewLenses: list(env.REVIEW_LENSES, ",").slice(0, 4),
 		claimsMode: (() => {
 			const mode = (env.CLAIMS ?? "wait").trim().toLowerCase();
 			if (mode !== "wait" && mode !== "warn") throw new Error(`CLAIMS must be wait or warn, got ${mode}`);

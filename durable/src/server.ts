@@ -13,6 +13,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AgentEvent, AssistantEntry, type ConversationId, watchEvents } from "@earendil-works/pi-durable";
 import type { Ticket } from "./docs.ts";
 import type { Factory } from "./host.ts";
+import { budgetState } from "./budget.ts";
 import { branchChanges, stepDiff } from "./diff.ts";
 import { git } from "./git.ts";
 import { addDocument, listDocuments, removeDocument, searchKnowledge, syncKnowledgeDir } from "./knowledge.ts";
@@ -362,6 +363,11 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 					return json(res, 200, await factory.setTicketModels(ticketId, change).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
 				}
 				if (action === "approve") return json(res, 200, await factory.approve(ticketId, typeof input.note === "string" ? input.note.slice(0, 20_000) : ""));
+				if (action === "budget") {
+					const value = Number(input.usd);
+					if (!Number.isFinite(value) || value < 0) throw new HttpFail(400, "usd must be a number >= 0");
+					return json(res, 200, await factory.setBudget(ticketId, value).catch((e: unknown) => { throw new HttpFail(409, e instanceof Error ? e.message : String(e)); }));
+				}
 				if (action === "claims") {
 					const mode = str(input.mode, "mode", 10);
 					if (mode !== "wait" && mode !== "warn") throw new HttpFail(400, "mode must be wait or warn");
@@ -462,7 +468,7 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 		for (const name of ["triage.md", "spec.md", "plan.md", "tests.md", "blocked.md", "verify-failed.md", "judge.txt", ...new Set([...ticket.reviews.map((r) => r.file), ...(ticket.steps ?? []).filter((s) => s.role === "review").map((s) => `review-${s.round}.md`)]), ...logs]) files[name] = await runFile(ticket, name);
 		// A running step's usage so far (an ended step carries its own).
 		const steps = await Promise.all((ticket.steps ?? []).map(async (s) => (s.usage == null ? { ...s, usage: await factory.stepUsage(s.conversationId) } : s)));
-return { ticket: { ...ticket, steps, events: ticket.events ?? [], paused: ticket.paused ?? null }, files, phases: factory.deps.config.lifecycle.phases.map((p) => ({ phase: p.key, label: p.label })), claims: await factory.claims() };
+return { ticket: { ...ticket, steps, events: ticket.events ?? [], paused: ticket.paused ?? null }, files, phases: factory.deps.config.lifecycle.phases.map((p) => ({ phase: p.key, label: p.label })), claims: await factory.claims(), budget: budgetState(ticket, factory.deps.config.ticketBudgetUsd) };
 	};
 	/**
 	 * The dashboard's state as server-sent events: the overview, and the ticket named by ?ticket=,

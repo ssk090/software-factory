@@ -110,6 +110,8 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.banner` | Alert (warning) | the budget is spent; above everything on the page |
 | `.notice` | Alert (warning), inline | the ticket is paused, why, and what happens next |
 | `.chip.sm` | Badge, small | inside dense rows (steps, log levels) |
+| Detail budget bar | muted text + Input + Button | spend, tokens, ticket budget, remaining and the plan estimate, with a Set budget control calling `POST /api/tickets/:id/budget` |
+
 | ticket detail claims | muted text + Alert | claimed paths/symbols, overlaps with other active tickets and the `baseMoved` notice when a base move made the ticket stale |
 
 | `#lifecycle-body` | Table + Card | read-only lifecycle phases (kind, roles, gate, autonomy) and scheduled triggers with Run now, under Settings |
@@ -117,6 +119,7 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `#prompt-box` | Card + Input + Textarea + File input + Checkbox + Button | the prompt ticket composer under Factory runs: optional title, multiple image/file attachments, "Also create in ClickUp", text, and a note saying whether the spec and lane code models accept images |
 | `#github-rows` | Table | open GitHub issues assigned to you under My sprint, with labels, factory state and Plan spec / Open |
 | `#tab-settings` knowledge form | Card + Input + Textarea + Button | the Knowledge base block under the model lanes: id, title, Markdown/text file or pasted content, Import (add or update) and Remove per document; calls `GET/POST /api/knowledge` |
+
 
 
 

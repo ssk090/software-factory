@@ -38,6 +38,7 @@ const USAGE = `usage: ff <command>
   run <ticket> [--fresh] [--gate] [--build] [--yes]
                              the whole pipeline without the spec gate (--gate: with it; --build: from an approved spec; --yes: accept triage)
   approve <ticket> [note]    approve a spec; the note goes to the coder
+  budget <ticket> <usd>      set a ticket's model spend cap (0 = none); raising it resumes a paused ticket
   claims <ticket> [wait|warn]
                              set this ticket's file-claim overlap policy (default from CLAIMS)
 }
@@ -370,6 +371,13 @@ async function main() {
 			if (!text.trim()) fail("usage: ff steer <ticket> <message>");
 			const r = await call<{ step: string }>(config, `/api/tickets/${encodeURIComponent(ref)}/steer`, { text });
 			return console.log(`sent to ${r.step}`);
+		}
+		case "budget": {
+			const ref = ticketArg(args);
+			const value = Number(args.filter((a) => a !== ref).at(-1));
+			if (!Number.isFinite(value) || value < 0) fail("usage: ff budget <ticket> <usd>");
+			const t = await call<Ticket>(config, `/api/tickets/${encodeURIComponent(ref)}/budget`, { usd: value });
+			return console.log(`budget for ${t.cid}: ${value > 0 ? `$${value.toFixed(2)}` : "none"}`);
 		}
 		case "claims": {
 			const ref = ticketArg(args);

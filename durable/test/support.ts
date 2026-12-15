@@ -206,6 +206,12 @@ export type Behaviour = {
 
 	/** Raw content of judge.json (a test of the judge's parser). */
 	judgeRaw?: string;
+	/** JSON written to RUN_DIR/task-graph.json by the planner. */
+	taskGraph?: unknown;
+	/** Files each sub-task id commits (sequential sub-agents). */
+	subtaskFiles?: Record<string, Record<string, string>>;
+	/** Markdown for a parallel review lens. */
+	reviewLens?: (lens: string, round: number) => string;
 	/** JSON written to RUN_DIR/claims.json by the planner (undefined: no claims file), or a function of the ticket id. */
 	claims?: unknown | ((ticketId: string) => unknown);
 	/** The file the coder commits (default file.txt), or a function of the ticket id. */
@@ -226,6 +232,7 @@ export type Behaviour = {
 	badHandoffStubborn?: boolean;
 	/** Old runs: no sidecar for roles that had only Markdown reports (code and fix still write theirs). */
 	legacyReports?: boolean;
+
 
 };
 
@@ -319,7 +326,12 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		if (prompt.includes("# Agent: planner")) {
 			const ticketId = /TICKET=(\S+)/.exec(prompt)?.[1] ?? "";
 			const claimsValue = typeof behaviour.claims === "function" ? (behaviour.claims as (id: string) => unknown)(ticketId) : behaviour.claims;
-			if (claimsValue !== undefined) return bash(`${sidecar("plan")}printf '%s\n' '${JSON.stringify(claimsValue).replace(/'/g, "'\\''")}' > ${run}/claims.json && printf 'plan: AC-1 -> ac1.test\n' > ${run}/plan.md`);
+			if (behaviour.taskGraph !== undefined || claimsValue !== undefined) {
+				let cmd = sidecar("plan");
+				if (claimsValue !== undefined) cmd += `printf '%s\n' '${JSON.stringify(claimsValue).replace(/'/g, "'\\''")}' > ${run}/claims.json && `;
+				if (behaviour.taskGraph !== undefined) cmd += `printf '%s\n' '${JSON.stringify(behaviour.taskGraph).replace(/'/g, "'\\''")}' > ${run}/task-graph.json && `;
+				return bash(`${cmd}printf 'plan: AC-1 -> ac1.test\n' > ${run}/plan.md`);
+			}
 			if (acted && needsSidecar("plan")) return write(`${run}/plan-report.json`, reportFor("plan"));
 
 			return write(`${run}/plan.md`, `plan: AC-1 -> ac1.test\n${behaviour.testCmd ? `TEST_CMD: ${behaviour.testCmd}\n` : ""}${behaviour.coderBackend ? `Repos: repo (form, list), ${behaviour.coderBackend} (field)\n` : ""}`);
@@ -330,6 +342,13 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		}
 		if (prompt.includes("# Agent: coder") && behaviour.coderGivesUp) {
 			return bash(`echo code >> file.txt; echo ${JSON.stringify(behaviour.coderGivesUp)} > ${run}/blocked.md && ${sidecar("code")}true`);
+		}
+		const subtask = /Sub-task \d+\/\d+ \(([^)]+)\)/.exec(prompt)?.[1];
+		if (prompt.includes("# Agent: coder") && subtask !== undefined && behaviour.subtaskFiles !== undefined) {
+			const files = behaviour.subtaskFiles[subtask] ?? {};
+			const q = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+			const writes = Object.entries(files).map(([path, content]) => `mkdir -p "$(dirname ${path})" && printf '%s' ${q(content)} > ${path}`).join(" && ");
+			return bash(`${writes} && git add -A && git commit -qm "subtask ${subtask}"`);
 		}
 		if (prompt.includes("# Agent: coder")) {
 			const escape = "{ git update-ref refs/heads/main HEAD; git branch other-ticket; git tag v-agent; } >" + `${run}/escape.log 2>&1;`;
@@ -373,6 +392,11 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		if (prompt.includes("# Agent: runtime checker")) return write(`${run}/runtime.md`, "Checked the form in the browser.\nVERDICT: PASS\n");
 		if (prompt.includes("# Agent: PR summary")) return bash(`${behaviour.summaryBash ? `${behaviour.summaryBash}; ` : ""}echo "title ${round}" > ${run}/pr-title.txt && echo body > ${run}/pr-body.md`);
 		if (prompt.includes("# Agent: code reviewer")) {
+			const lens = /Parallel review lens: ([a-z0-9_-]+)/.exec(prompt)?.[1];
+			if (lens !== undefined) {
+				const body = behaviour.reviewLens?.(lens, round) ?? "P3 ok: nothing blocking.\nVERDICT: PASS\n";
+				return bash(`printf '%b' ${JSON.stringify(body)} > ${run}/review-${round}-${lens}.md`);
+			}
 			// Round 1 also leaves an inline comment with a one-click suggestion (and one malformed entry the factory drops).
 			const inline = round === 1 ? JSON.stringify([{ path: "file.txt", line: 1, body: "🔴 issue (blocking): **x**\n\n```suggestion\nfix\n```" }, { path: "file.txt" }]) : "[]";
 			const report = behaviour.reviewBody === undefined ? sidecar("review") : "";
@@ -391,7 +415,6 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		}
 		if (prompt.includes("# Agent: integrate")) {
 			return bash(behaviour.integrator ?? "git add -A && git commit --no-edit");
-
 		}
 		if (prompt.includes("# Agent: judge")) {
 			if (behaviour.judgeRaw !== undefined) return write(`${run}/judge.json`, behaviour.judgeRaw);

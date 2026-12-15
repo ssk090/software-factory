@@ -158,8 +158,8 @@ export type Ticket = {
 	autoApprove?: boolean;
 	/** Your model for a role on this ticket (role -> "<provider>/<model>"): first in that role's chain. */
 	models?: Record<string, string>;
-	/** Jev's routing for this ticket: where each chain starts, and what Jev said (null: no Jev). */
-	route?: { start: number; jev: string | null; family?: string | null; consequence?: number | null; complexity?: number | null } | null;
+	/** Jev's routing and the router's tier/task decision for this ticket. */
+	route?: { start: number; jev: string | null; tier?: "low" | "medium" | "high"; taskType?: string; reason?: string | null; family?: string | null; consequence?: number | null; complexity?: number | null } | null;
 	/** Ticket type from Jev or triage: bug, feature or chore (drives what phases apply). */
 	type?: "bug" | "feature" | "chore" | null;
 	/** Triage result, when the optional triage phase ran. */
@@ -171,8 +171,14 @@ export type Ticket = {
 	} | null;
 	/** The scheduled trigger that made this ticket, if any. */
 	trigger?: { name: string; kind?: string; budgetUsd?: number; hash?: string; skipGate?: boolean } | null;
-	/** Optional per-ticket model spend cap in USD (0 or unset: none). */
+	/** Per-ticket budget in USD (0 or unset: TICKET_BUDGET_USD default). */
 	budgetUsd?: number;
+	/** Cost/token/time estimate after the spec and plan. */
+	estimate?: { tokensMin: number; tokensMax: number; costMin: number; costMax: number; checkSeconds: number; reason: string; at: number } | null;
+	/** Sub-agent task graph (RUN_DIR/task-graph.json) for complex tickets. */
+	taskGraph?: { tasks: { id: string; title: string; acIds: string[]; files: string[]; dependencies?: string[]; doneCheck?: string; testFiles?: string[]; repos?: string[] }[] } | null;
+	/** Parallel review lenses for the current round. */
+	lensReviews?: { round: number; items: { lens: string; conversationId: number; model: string; done: boolean; error: string | null }[] } | null;
 	/** Accept a READY triage report without waiting for a person (ff run --yes, config). */
 	triageAutoAccept?: boolean;
 	/** The run waits at "Select models" until you confirm the models (the dashboard's switch). */
