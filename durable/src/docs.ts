@@ -113,7 +113,7 @@ export type Ticket = {
 	slot: number | null;
 	specStatus: "READY" | "NEEDS_INPUT" | null;
 	approved: { at: number; note: string } | null;
-	verify: { round: number; ok: boolean; log: string }[];
+	verify: { round: number; ok: boolean; log: string; ms?: number }[];
 	reviews: { round: number; verdict: "PASS" | "FIX"; file: string }[];
 	pr: string | null;
 	/** The draft PRs the factory opened in backend repos (BACKEND_REPOS), by repo name. */

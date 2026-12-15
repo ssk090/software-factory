@@ -47,6 +47,7 @@ import { askJev, describe, startIndex } from "./jev.ts";
 import { chain, family, type Lanes, modelName, parseModel, pickModel, plannedModels, withOverrides } from "./lanes.ts";
 import { buildPrompt, hasRole, STEP_EXTENSIONS } from "./roles.ts";
 import { steFaults, steRoles } from "./ste.ts";
+import { runFreshVerify } from "./verifier.ts";
 import { TicketGone, type Tracker } from "./tracker.ts";
 
 export type PipelineDeps = {
@@ -507,23 +508,34 @@ export function createPipeline(deps: PipelineDeps) {
 	 * verify <round>: the factory runs VERIFY_CMD itself and does not take an agent's word. Round 1 is
 	 * the untouched base branch. When that already fails, the gate only reports.
 	 */
-	const verify = async (ticket: Ticket, round: number, baselineRed: boolean, context: Context, logName = `verify-${round}.log`, retry = 0): Promise<{ ok: boolean; killed: boolean; tail: string; retried: boolean }> => {
-		if (!config.verifyCmd) return { ok: true, killed: false, tail: "", retried: false };
+	const verify = async (ticket: Ticket, round: number, baselineRed: boolean, context: Context, logName = `verify-${round}.log`, retry = 0, fresh = false): Promise<{ ok: boolean; killed: boolean; tail: string; retried: boolean; ms: number; freshLog: string | null }> => {
+		if (!config.verifyCmd) return { ok: true, killed: false, tail: "", retried: false, ms: 0, freshLog: null };
+		const freshLog = fresh ? (round === 0 ? "verify-fresh-sync.log" : `verify-fresh-${round}.log`) : null;
 		const runOnce = async () => {
-			const code = await exec(ticket, await verifyCommand(), logName, context);
-			const text = await readText(join(ticket.run!, logName));
-			const tailText = text.split("\n").slice(-120).join("\n");
-			// Killed (out of memory, SIGKILL) is no result at all: never a red base, and not the code's fault.
-			return { code, text, tail: tailText, killed: code !== 0 && KILLED.test(tailText) };
+			if (!fresh || freshLog === null) {
+				const code = await exec(ticket, await verifyCommand(), logName, context);
+				const text = await readText(join(ticket.run!, logName));
+				const tailText = text.split("\n").slice(-120).join("\n");
+				// Killed (out of memory, SIGKILL) is no result at all: never a red base, and not the code's fault.
+				return { code, text, tail: tailText, killed: code !== 0 && KILLED.test(tailText), ms: 0 };
+			}
+			const result = await runFreshVerify({ config, ticket, round, command: await verifyCommand(), context, identity: deps.identity, logName: freshLog });
+			if (result.setupFailed) throw new Blocked(`fresh verifier SETUP_CMD failed (exit ${result.code}, ${result.setupLog ?? freshLog}): ${result.tail.slice(0, 500)}`);
+			const text = await readText(join(ticket.run!, freshLog));
+			// Keep the usual verify-N.log name as the copy the pipeline and reviewer read.
+			await writeFile(join(ticket.run!, logName), text);
+			return { code: result.code, text, tail: result.tail, killed: result.killed, ms: result.ms };
 		};
 		let result = await runOnce();
 		let retried = false;
+		let totalMs = result.ms;
 		// A check that fails once and passes on a retry is flaky: it must not send the coder back, and the
 		// coordinator hears only about the failures that stay. A killed run has no result, so no retry.
 		if (result.code !== 0 && !result.killed && retry > 0) {
 			retried = true;
 			const first = result;
 			result = await runOnce();
+			totalMs += result.ms;
 			const head = `[factory] VERIFY_CMD failed once (exit ${first.code}). Its last lines:\n${first.text.split("\n").slice(-60).join("\n")}\n\n[factory] the retry:\n`;
 			await writeFile(join(ticket.run!, logName), `${head}${result.text}`);
 			result.tail = (await readText(join(ticket.run!, logName))).split("\n").slice(-120).join("\n");
@@ -544,7 +556,7 @@ export function createPipeline(deps: PipelineDeps) {
 			if (baselineRed) lines.push("", `The same command also fails on ${config.base} before this ticket (verify-1.log). A failure that ${config.base} does not have, such as a new failing test or a new type error, is this ticket's bug: the reviewer counts it as a P1. Last lines on ${config.base}:`, "", base === "" ? "(no output)" : fenced(base));
 			await writeFile(failed, `${lines.join("\n")}\n`);
 		}
-		return { ok, killed: result.killed, tail: result.tail, retried };
+		return { ok, killed: result.killed, tail: result.tail, retried, ms: totalMs, freshLog };
 	};
 	const KILLED_HELP = `give the sandbox more memory (SANDBOX_ARGS="--memory 8g", and Docker's own memory limit) or lower the check's parallelism, then Run again`;
 	/** VERIFY_CMD, or the way to run it that the coordinator found fits this machine. */
@@ -1223,7 +1235,7 @@ export function createPipeline(deps: PipelineDeps) {
 		},
 		"verify-base": async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
-			const { ok, killed, tail, retried } = await verify(ticket, 1, false, context, "verify-1.log", 1);
+			const { ok, killed, tail, retried, ms: baseMs } = await verify(ticket, 1, false, context, "verify-1.log", 1, false);
 			// Killed (out of memory): the coordinator finds a way to run the same check that fits.
 			if (killed && (await canRepair(task, "verify-base"))) {
 				throw new Repairable("killed", `VERIFY_CMD was killed on ${config.base} (out of memory or SIGKILL)`, `$ ${await verifyCommand()}\n${tail}`);
@@ -1233,7 +1245,7 @@ export function createPipeline(deps: PipelineDeps) {
 			if (red) log(ticket, `origin/${config.base} already fails VERIFY_CMD twice (verify-1.log): the verify gate will report, not block`);
 			await advance(task, runtime, context, { phase: "test", baselineRed: red }, (t) => {
 				if (!config.verifyCmd) return;
-				t.verify.push({ round: 1, ok, log: "verify-1.log" });
+				t.verify.push({ round: 1, ok, log: "verify-1.log", ms: baseMs });
 				addEvent(t, ok ? { kind: "verify", text: retried ? `VERIFY_CMD failed once on ${config.base} and passed on the second run (verify-1.log): the gate stays on` : `VERIFY_CMD passes on ${config.base}` }
 					: killed ? { kind: "verify", level: "warn", text: `VERIFY_CMD was killed on ${config.base} (out of memory or SIGKILL, verify-1.log): no result, so the gate stays on. To fix: ${KILLED_HELP}` }
 					: { kind: "verify", level: "warn", text: `${config.base} already fails VERIFY_CMD (verify-1.log): the verify gate will report, not block` });
@@ -1280,13 +1292,14 @@ export function createPipeline(deps: PipelineDeps) {
 			const ticket = await ticketOf(task, runtime, context);
 			const cp = task.state.checkpoint;
 			const round = cp.round === 1 ? 2 : 3;
-			const { ok, killed, tail, retried } = await verify(ticket, round, cp.baselineRed, context, `verify-${round}.log`, 1);
+			const { ok, killed, tail, retried, ms } = await verify(ticket, round, cp.baselineRed, context, `verify-${round}.log`, 1, true);
 			if (killed && (await canRepair(task, "verify-code"))) throw new Repairable("killed", `VERIFY_CMD was killed (out of memory or SIGKILL, verify-${round}.log)`, `$ ${await verifyCommand()}\n${tail}`);
 			if (killed) throw new Blocked(`VERIFY_CMD was killed (out of memory or SIGKILL, verify-${round}.log): ${KILLED_HELP}`);
 			const record = (t: Ticket) => {
 				if (!config.verifyCmd) return;
-				t.verify.push({ round, ok, log: `verify-${round}.log` });
+				t.verify.push({ round, ok, log: `verify-${round}.log`, ms });
 				addEvent(t, { kind: "verify", level: ok ? "info" : cp.baselineRed ? "warn" : "error", text: `VERIFY_CMD ${ok ? "passes" : "fails"}${retried && ok ? " (flaky: it failed once)" : ""} after the coder's ${cp.round === 1 ? "first" : "second"} try (verify-${round}.log)` });
+				addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `Fresh verifier ${ok ? "passed" : "failed"} in ${duration(ms)} (verify-fresh-${round}.log; fresh worktree and container)` });
 			};
 			if (ok || cp.baselineRed) {
 				await advance(task, runtime, context, { phase: "docs", round: 1 }, record);
@@ -1347,13 +1360,16 @@ export function createPipeline(deps: PipelineDeps) {
 			}
 			const moved = !/Already up to date/i.test(merged.stdout);
 			// The base's own changes can break this branch: the check runs on the merge.
-			const { ok, killed, tail } = await verify(ticket, 0, task.state.checkpoint.baselineRed, context, "verify-sync.log", 1);
+			const { ok, killed, tail, ms: syncMs } = await verify(ticket, 0, task.state.checkpoint.baselineRed, context, "verify-sync.log", 1, true);
 			if (killed && (await canRepair(task, "sync-base"))) throw new Repairable("killed", "VERIFY_CMD was killed after the base merge (out of memory or SIGKILL)", `$ ${await verifyCommand()}\n${tail}`);
 			if (killed) throw new Blocked(`VERIFY_CMD was killed after the base merge (out of memory or SIGKILL, verify-sync.log): ${KILLED_HELP}`);
 			if (!ok && !task.state.checkpoint.baselineRed) throw new Repairable("verify", "VERIFY_CMD fails after the base merge (verify-sync.log)", `$ ${await verifyCommand()}\n${tail}`);
 			await advance(task, runtime, context, { phase: "pr-summary", step: null }, (t) => {
 				addEvent(t, { kind: "git", text: moved ? `Merged origin/${config.base} into ${t.branch}` : `The base did not move: origin/${config.base} is already in ${t.branch}` });
-				if (config.verifyCmd) addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `VERIFY_CMD ${ok ? "passes" : "fails"} after the base merge (verify-sync.log)` });
+				if (config.verifyCmd) {
+					addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `VERIFY_CMD ${ok ? "passes" : "fails"} after the base merge (verify-sync.log)` });
+					addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `Fresh verifier ${ok ? "passed" : "failed"} in ${duration(syncMs)} (verify-fresh-sync.log; fresh worktree and container)` });
+				}
 			});
 		},
 		"pr-summary": async (task, runtime, context) => {
@@ -1435,11 +1451,12 @@ export function createPipeline(deps: PipelineDeps) {
 			await onBranch(ticket, "fixer");
 			await keptTests(ticket, task.state.checkpoint.frozen, "fixer");
 			// A failure goes to the next reviewer as verify-failed.md, who must count it as a P1.
-			const { ok, retried } = await verify(ticket, 3 + round, task.state.checkpoint.baselineRed, context, `verify-${3 + round}.log`, 1);
+			const { ok, retried, ms: fixMs } = await verify(ticket, 3 + round, task.state.checkpoint.baselineRed, context, `verify-${3 + round}.log`, 1, true);
 			await advance(task, runtime, context, { phase: "push-fix", step: null, fixed: true }, (t) => {
 				if (!config.verifyCmd) return;
-				t.verify.push({ round: 3 + round, ok, log: `verify-${3 + round}.log` });
+				t.verify.push({ round: 3 + round, ok, log: `verify-${3 + round}.log`, ms: fixMs });
 				addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `VERIFY_CMD ${ok ? "passes" : "fails"}${retried && ok ? " (flaky: it failed once)" : ""} after fix ${round} (verify-${3 + round}.log)` });
+				addEvent(t, { kind: "verify", level: ok ? "info" : "warn", text: `Fresh verifier ${ok ? "passed" : "failed"} in ${duration(fixMs)} (verify-fresh-${3 + round}.log; fresh worktree and container)` });
 			});
 		},
 		"push-fix": async (task, runtime, context) => {
