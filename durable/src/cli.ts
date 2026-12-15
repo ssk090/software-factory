@@ -11,6 +11,7 @@ import { type Config, loadConfig } from "./config.ts";
 import type { Ticket } from "./docs.ts";
 import { git, run, useOriginUrl } from "./git.ts";
 import { GitHubCli } from "./github.ts";
+import { context7Doctor } from "./context7.ts";
 import { egressDoctor } from "./egress.ts";
 import { Factory, type HostDeps, type Scoreboard } from "./host.ts";
 import { requestJson } from "./http.ts";
@@ -314,6 +315,8 @@ async function doctor(config: Config) {
 		const graph = await run(config.graphCommand, ["-v"]);
 		graph.code === 0 ? ok(`code-review-graph ${config.graphCommand}`) : warn(`GRAPH_CONTEXT=1 but ${config.graphCommand} did not answer (the hybrid index still works)`);
 	} else warn("GRAPH_CONTEXT=0: the spec gets hybrid-index context only, no code-review-graph MCP leads");
+	const docs = context7Doctor(config);
+	docs.ok ? ok(docs.text) : warn(docs.text);
 	const file = process.env.FACTORY_CONFIG || join(config.here, "config.env");
 	const mode = await stat(file).then((s) => s.mode & 0o077, () => 0);
 	if (mode !== 0) warn(`${file} holds secrets but others can read it (chmod 600)`);

@@ -41,6 +41,14 @@ export type Config = {
 	readonly graphContext: boolean;
 	/** CODE_REVIEW_GRAPH_CMD: the code-review-graph executable (default: on PATH). */
 	readonly graphCommand: string;
+	/** CONTEXT7=1: agents may call the host-side docs_search tool for current library docs. */
+	readonly context7: boolean;
+	/** CONTEXT7_API_KEY: stays on the factory host, never in a sandbox. */
+	readonly context7Key: string;
+	/** Queries allowed per ticket (default 5). */
+	readonly context7MaxQueries: number;
+	/** Context7 Search endpoint (CONTEXT7_URL, tests point it at a fake server). */
+	readonly context7Url: string;
 	readonly backendBase: string;
 	/** Run in each changed backend repo before its push (empty: none). */
 	readonly backendVerifyCmd: string;
@@ -136,6 +144,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 	const egress = parseEgressConfig(env, sandbox);
 	const reposDir = resolve(env.REPOS_DIR || join(home, "Documents/work"));
 	const reposFile = (env.REPOS_FILE ?? "").trim();
+	const context7Url = (env.CONTEXT7_URL || "https://context7.com/api/v3/search").trim();
+	try {
+		new URL(context7Url);
+	} catch {
+		throw new Error(`CONTEXT7_URL=${context7Url} is not a URL`);
+	}
 	const repos = reposFile === "" ? [] : loadRepoCatalog(resolve(here, reposFile), reposDir);
 	const clickup = {
 		token: env.CLICKUP_TOKEN ?? "",
@@ -168,6 +182,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		reposFile: reposFile === "" ? "" : resolve(here, reposFile),
 		graphContext: flag(env.GRAPH_CONTEXT, false),
 		graphCommand: (env.CODE_REVIEW_GRAPH_CMD || "code-review-graph").trim(),
+		context7: flag(env.CONTEXT7, false),
+		context7Key: env.CONTEXT7_API_KEY ?? "",
+		context7MaxQueries: Math.max(0, Math.floor(num(env.CONTEXT7_MAX_QUERIES, 5, "CONTEXT7_MAX_QUERIES"))),
+		context7Url,
 		backendBase: env.BACKEND_BASE || "develop",
 		backendVerifyCmd: env.BACKEND_VERIFY_CMD ?? "",
 		statuses: {
