@@ -133,6 +133,8 @@ The coder and the fixer follow [ponytail](https://github.com/dietrichgebert/pony
 
 Agents (`agents/*.md`, see `agents/README.md`): spec writer, planner, test writer, coder, docs writer, runtime checker, PR summary writer, code reviewer, fixer, judge. Delete `docs.md` to turn the docs writer off. The runtime checker runs only when `RUNTIME_CHECK=1` and the change touches UI files. Each writes the files its prompt names into the run folder (`runs/<ticket>/`). The pipeline checks them before it moves on.
 
+- **Live docs lookup (Context7):** `CONTEXT7=1` adds a host-side `docs_search` tool to every agent step. Before relying on an uncertain library, framework or platform API signature, an agent can query [Context7](https://context7.com/) Search and cite the source URLs it returns. The factory process makes the request; `CONTEXT7_API_KEY` (optional, keyless requests are rate-limited by IP) stays on the host and never enters a sandbox env, file or argv. Query text is redacted with `secrets.ts` before it leaves the machine (query text does leave the machine), capped per ticket by `CONTEXT7_MAX_QUERIES` (default 5), logged without the key in the ticket events and `runs/<ticket>/docs-queries.log`, and a Context7 error or timeout degrades to no docs without blocking the step. `ff doctor` reports whether Context7 is on and at which endpoint, without spending a query.
+
 ### Ticket cells: what keeps tickets apart
 | Shared thing | What keeps tickets apart |
 |---|---|

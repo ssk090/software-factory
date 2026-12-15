@@ -53,3 +53,4 @@ Each file starts with a header:
 - **Change which models an agent uses:** edit `../durable/lanes.json`.
 - **Add an agent:** add its file, give it a lane or alias in `../durable/lanes.json`, and add a phase that runs it (`runAgent(task, runtime, context, "<name>", round)`) where it belongs in `../durable/src/pipeline.ts`.
 - **Edits take effect at the next step:** a step's prompt is built from its file when the step starts.
+- **Live docs (`CONTEXT7=1`):** every step can call the host-side `docs_search` tool (`durable/src/context7.ts`) for current library and API documentation. The tool runs in the factory process, so the API key never reaches the sandbox; its prompt line tells the agent to cite the source URLs and never to put a secret in the query.
