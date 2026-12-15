@@ -9,9 +9,10 @@ import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import type { TaskId } from "@earendil-works/pi-durable";
 import { type Config, loadConfig } from "./config.ts";
 import type { Ticket } from "./docs.ts";
-import { git, run, useOriginUrl } from "./git.ts";
+import { git, gitIdentity, run, useOriginUrl } from "./git.ts";
 import { GitHubCli } from "./github.ts";
 import { Factory, type HostDeps, type Scoreboard } from "./host.ts";
+import { integrate } from "./integrate.ts";
 import { requestJson } from "./http.ts";
 import { writeIndexCatalog } from "./index/catalog.ts";
 import { indexCommand } from "./index/cli.ts";
@@ -45,6 +46,8 @@ const USAGE = `usage: ff <command>
   fix <sentry issue id>      make a ticket from a Sentry issue and plan its spec
   sprint                     your tasks in the current ClickUp sprint
   index <command>            the codebase index: build, update, status, repos, search, map, bench, clean (--all / --repo NAME for the catalog)
+  integrate [--into B] [--label L] [--pr N ...] [--include-drafts] [--fresh]
+                             merge open factory PRs one by one into an integration branch (default integration/factory)
   gc [days]                  remove worktrees of merged or closed PRs, or idle ones
   doctor                     check everything a run needs
   health                     exit 0 when the factory serves (container healthcheck)
@@ -428,6 +431,41 @@ async function main() {
 		}
 		case "index":
 			return indexCommand(config, args);
+		case "integrate": {
+			let into: string | undefined;
+			let label: string | undefined;
+			let includeDrafts = false;
+			let fresh = false;
+			const prs: number[] = [];
+			for (let i = 0; i < args.length; i++) {
+				const arg = args[i]!;
+				if (arg === "--into") into = args[++i];
+				else if (arg === "--label") label = args[++i];
+				else if (arg === "--include-drafts") includeDrafts = true;
+				else if (arg === "--fresh") fresh = true;
+				else if (arg === "--pr") {
+					for (const part of (args[++i] ?? "").split(",")) {
+						const n = Number(part);
+						if (!Number.isInteger(n) || n < 1) fail("usage: ff integrate [--pr N ...]");
+						prs.push(n);
+					}
+				} else if (arg.startsWith("--into=")) into = arg.slice(7);
+				else if (arg.startsWith("--label=")) label = arg.slice(8);
+				else if (arg.startsWith("--pr=")) {
+					for (const part of arg.slice(5).split(",")) {
+						const n = Number(part);
+						if (!Number.isInteger(n) || n < 1) fail("usage: ff integrate [--pr N ...]");
+						prs.push(n);
+					}
+				} else fail(`unknown option ${arg}\n${USAGE}`);
+			}
+			const lanes = await loadLanes(process.env.LANES_FILE || join(config.here, "durable", "lanes.json"));
+			const identity = await gitIdentity(config.repo);
+			const report = await integrate({ config, gitHost: new GitHubCli(), models: builtinModels(), lanes, identity, log: (line) => console.log(line) }, { into, label, includeDrafts, fresh, prs });
+			console.log(`integrate ${report.into}: ${report.merged.length} merged, ${report.skipped.length} skipped, ${report.blocked.length} blocked (logs ${report.logs})`);
+			if (!report.ok) process.exitCode = 1;
+			return;
+		}
 		case "gc": {
 			if ((await server(config)) !== null) {
 				const r = await call<{ removed: string[] }>(config, "/api/gc", {});

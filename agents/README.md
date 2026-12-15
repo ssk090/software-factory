@@ -23,6 +23,7 @@ conversation when the factory runs again.
 | fixer | `fix.md` | latest review | commits, `fix-notes.md` |
 | coordinator | `coordinate.md` | `failure-N.md` (a failed check, a refused push, a secret the scan found), spec, plan, tests | a fix on the branch, `repair-N.md` (ends with LESSON:), or `blocked.md` |
 | judge | `judge.md` | everything, plus the real diff | `judge.json`: criteria met, hallucinations, score, prompt fixes |
+| integrator (`ff integrate`) | `integrate.md` | conflicted integration worktree, both sides' commits | resolved conflicts and the merge commit (or a clean code fix), never a push |
 
 Flow: spec -> planner -> (human gate) -> test writer -> coder -> docs -> runtime (UI change, RUNTIME_CHECK=1) -> sync the base -> PR summary -> draft PR -> review <-> fix -> PR summary again -> judge -> ready. The coordinator runs between phases when a check the factory runs fails. The checks are a refused push, the secret scan, and VERIFY_CMD after the coder's second try. The phase runs again after its repair.
 
