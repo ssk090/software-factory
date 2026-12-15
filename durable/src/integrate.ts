@@ -71,7 +71,7 @@ export async function integrate(deps: IntegrateDeps, options: IntegrateOptions =
 	const report: IntegrateReport = { ok: true, into, merged: [], skipped: [], blocked: [], worktree, logs: logDir };
 	if (gitHost.listOpen === undefined) throw new Error("the git host cannot list open PRs (listOpen is missing)");
 	const listed = (await gitHost.listOpen(config.repo, { label: options.label ?? config.prLabel, includeDrafts: options.includeDrafts === true }))
-		.slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.number - b.number);
+		.slice().sort((a, b) => (a.createdAt ?? "").localeCompare(b.createdAt ?? "") || a.number - b.number);
 	let prs: OpenPull[] = listed;
 	if (options.prs !== undefined && options.prs.length > 0) {
 		const wanted = new Set(options.prs);

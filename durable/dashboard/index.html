@@ -2487,7 +2487,30 @@
           max-height: none;
         }
       }
-    </style>
+
+/* ---- Work board ---- */
+.board-wrap { display: flex; gap: 12px; }
+.board-filters { flex-wrap: wrap; }
+.board-cols { display: flex; gap: 12px; overflow-x: auto; padding: 4px 2px 12px; align-items: flex-start; scroll-snap-type: x proximity; }
+.board-col { flex: 0 0 308px; min-width: 308px; background: var(--muted); border: 1px dashed var(--border); border-radius: var(--radius-xl); padding: 10px; scroll-snap-align: start; }
+.board-col-head { display: flex; align-items: center; gap: 8px; padding: 2px 4px 10px; font-weight: 600; }
+.board-col-head .count { margin-left: auto; }
+.board-cards { display: flex; flex-direction: column; gap: 8px; }
+.board-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-xl); padding: 10px 12px; cursor: pointer; display: flex; flex-direction: column; gap: 6px; }
+.board-card:hover, .board-card:focus-visible { border-color: var(--ring); }
+.board-card.blocked { border-color: color-mix(in oklch, var(--destructive) 45%, transparent); background: color-mix(in oklch, var(--destructive) 8%, var(--card)); }
+.board-card.paused, .board-card.waiting { border-color: color-mix(in oklch, var(--warning) 45%, transparent); }
+.board-card.done { border-color: color-mix(in oklch, var(--success) 55%, transparent); }
+.board-card.canceled { opacity: 0.65; }
+.board-card .top { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted-foreground); }
+.board-card .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-card .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 12px; }
+.board-card .reason { font-size: 12px; color: var(--destructive); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-card .acts { display: flex; gap: 6px; align-items: center; }
+.board-card .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--info); display: inline-block; animation: pulse 1.6s ease-in-out infinite; }
+.board-empty { color: var(--muted-foreground); font-size: 12px; padding: 8px 4px; }
+@media (max-width: 760px) { .board-col { flex-basis: 82vw; min-width: 82vw; } .board-cols { padding-bottom: 8px; } }
+</style>
   </head>
   <body>
     <div class="shell">
@@ -2521,7 +2544,12 @@
         </div>
         <div class="nav-label">Work</div>
         <nav id="tabs">
-          <button data-tab="sentry" class="on" title="Fix first">
+          <button data-tab="board" title="Work board">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="18" rx="1"/><rect x="14" y="3" width="7" height="10" rx="1"/><rect x="14" y="17" width="7" height="4" rx="1"/></svg
+            ><span class="label">Board</span>
+            <span id="n-board" class="count muted"></span>
+          </button>
+          <button data-tab="sentry" title="Fix first">
             <svg
               class="ic"
               viewBox="0 0 24 24"
@@ -2708,6 +2736,52 @@
         </div>
         <main id="main">
           <div>
+            <section class="card" id="tab-board" hidden>
+              <div class="bar">
+                <h2>Work board</h2>
+                <span class="seg">
+                  <button class="act on" id="board-mode-board">Board</button>
+                  <button class="act" id="board-mode-list">List</button>
+                </span>
+                <span class="grow"></span>
+                <input type="text" id="board-q" placeholder="Search id or title" style="width: 200px" />
+                <button class="act" id="board-sync">Sync PRs</button>
+              </div>
+              <div class="bar board-filters">
+                <select id="board-state" aria-label="State filter">
+                  <option value="">All states</option>
+                  <option value="needs-you">Needs you</option>
+                  <option value="running">Running</option>
+                  <option value="blocked">Blocked</option>
+                  <option value="paused">Paused</option>
+                  <option value="review">Review</option>
+                  <option value="done">Done</option>
+                </select>
+                <select id="board-source" aria-label="Source filter">
+                  <option value="">All sources</option>
+                  <option value="clickup">ClickUp</option>
+                  <option value="sentry">Sentry</option>
+                  <option value="prompt">Prompt</option>
+                  <option value="github">GitHub issues</option>
+                  <option value="other">Other</option>
+                </select>
+                <select id="board-assignee" aria-label="Assignee filter"><option value="">All assignees</option></select>
+                <select id="board-type" aria-label="Type filter">
+                  <option value="">All types</option>
+                  <option value="Bug">Bug</option>
+                  <option value="Feature">Feature</option>
+                  <option value="Chore">Chore</option>
+                </select>
+                <select id="board-sort" aria-label="Sort">
+                  <option value="updated">Updated</option>
+                  <option value="opened">Opened</option>
+                  <option value="state">State</option>
+                </select>
+              </div>
+              <div id="board-note" class="muted"></div>
+              <div class="board-cols" id="board-columns" aria-live="polite"></div>
+              <div id="board-footer" class="muted"></div>
+            </section>
             <section class="card" id="tab-sentry">
               <div class="bar">
                 <h2>Production issues (Sentry)</h2>
@@ -3408,6 +3482,7 @@
           for (const x of document.querySelectorAll("#tabs button"))
             x.classList.toggle("on", x === b);
           for (const name of [
+            "board",
             "sentry",
             "sprint",
             "runs",
@@ -3419,6 +3494,7 @@
           ])
             $(`tab-${name}`).hidden = name !== tab;
           replay($(`tab-${tab}`), "view-in");
+          if (tab === "board") loadBoard(true);
           if (tab === "sprint") loadSprint(false);
           if (tab === "perf") loadPerf();
           if (tab === "quality") loadQuality();
@@ -8770,6 +8846,142 @@
           : "";
       }
 
+
+      // ---- Work board ----
+      let boardData = null;
+      let boardTimer = null;
+      const boardPrefs = (() => {
+        try { return JSON.parse(localStorage.getItem("sf.board") || "{}"); } catch { return {}; }
+      })();
+      const B = (id) => $(`board-${id}`);
+      const boardFilter = () => ({
+        q: B("q").value.trim().toLowerCase(), state: B("state").value, source: B("source").value,
+        assignee: B("assignee").value, type: B("type").value, sort: B("sort").value,
+      });
+      function saveBoardPrefs() {
+        try { localStorage.setItem("sf.board", JSON.stringify(boardFilter())); } catch { /* optional */ }
+      }
+      async function loadBoard(show) {
+        try {
+          boardData = await api("/api/board");
+          drawBoard();
+        } catch (e) {
+          if (show) flash(e.message, true);
+        }
+      }
+      function scheduleBoard() {
+        clearTimeout(boardTimer);
+        boardTimer = setTimeout(() => { if (tab === "board" && !typing()) loadBoard(false); }, 150);
+      }
+      const BOARD_STATUS_CLASS = (c) => {
+        if (c.blocked || c.state === "stopped") return "bad";
+        if (c.paused || c.waiting || c.statusLabel === "Changes requested") return "warn";
+        if (c.statusLabel === "Merged" || c.statusLabel === "Approved" || c.statusLabel === "PR ready") return "ok";
+        if (c.statusLabel === "Running" || c.statusLabel === "Reviewing") return "run";
+        return "";
+      };
+      function boardMatches(card, f) {
+        if (f.q && !(`${card.key} ${card.id} ${card.title}`.toLowerCase().includes(f.q))) return false;
+        if (f.source && card.source !== f.source) return false;
+        if (f.assignee && (card.assignee || "") !== f.assignee) return false;
+        if (f.type && card.type !== f.type) return false;
+        if (f.state === "needs-you" && !(card.waiting || card.paused || card.blocked || (card.kind === "pr" && card.waiting))) return false;
+        if (f.state === "running" && card.statusLabel !== "Running") return false;
+        if (f.state === "blocked" && !card.blocked) return false;
+        if (f.state === "paused" && !card.paused) return false;
+        if (f.state === "review" && card.column !== "review") return false;
+        if (f.state === "done" && card.column !== "done") return false;
+        return true;
+      }
+      async function boardAct(card, label, fn, ev) {
+        ev?.stopPropagation();
+        const btn = ev?.currentTarget;
+        if (btn) btn.disabled = true;
+        try { await fn(); await refresh(); await loadBoard(false); }
+        catch (e) { flash(e.message, true); if (btn) btn.disabled = false; }
+      }
+      function boardCard(card) {
+        const run = () => {
+          if (card.kind === "ticket") return boardAct(card, "Run", () => api(`/api/tickets/${encodeURIComponent(card.id)}/start`, { gate: !card.pr, fresh: false }), event);
+          return boardAct(card, "Review", () => api(`/api/board/prs/${encodeURIComponent(card.key)}/review`, {}), event);
+        };
+        const open = () => {
+          if (card.kind === "ticket") openTicket(card.id);
+          else if (card.url) window.open(card.url, "_blank", "noopener");
+        };
+        return el("div", {
+          class: `board-card ${card.column === "done" ? "done" : ""} ${card.column === "canceled" ? "canceled" : ""} ${card.blocked ? "blocked" : ""} ${card.paused ? "paused" : ""} ${card.waiting ? "waiting" : ""}`,
+          tabindex: "0", role: "button", title: card.title,
+          onclick: open,
+          onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } },
+        },
+          el("div", { class: "top" },
+            el("strong", {}, card.key),
+            card.statusLabel === "Running" || card.statusLabel === "Reviewing" ? el("span", { class: "live-dot", "aria-label": "running" }) : null,
+            el("span", {}, card.assignee || card.requester || ""),
+            el("span", { class: "grow" }),
+            el("time", { datetime: new Date(card.updated).toISOString() }, ago(Date.now() - card.age)),
+          ),
+          el("div", { class: "title" }, card.title),
+          el("div", { class: "meta" },
+            el("span", { class: "chip" }, card.type),
+            el("span", { class: `chip ${BOARD_STATUS_CLASS(card)}` }, card.statusLabel),
+            el("span", { class: "muted" }, card.phaseLabel),
+            card.kind === "pr" && card.url ? el("span", { class: "muted" }, "PR") : null,
+          ),
+          card.blocked ? el("div", { class: "reason" }, card.blocked) : null,
+          el("div", { class: "acts" },
+            el("button", {
+              class: card.action === "approve" || card.action === "plan" || card.action === "review" || card.action === "re-review" ? "act primary" : "act",
+              onclick: (e) => {
+                e.stopPropagation();
+                if (card.action === "open" || card.action === "review-pr") return open();
+                if (card.action === "plan") return boardAct(card, "Plan", () => api(`/api/tickets/${encodeURIComponent(card.id)}/start`, { gate: true }), e);
+                if (card.action === "approve") return boardAct(card, "Approve", () => api(`/api/tickets/${encodeURIComponent(card.id)}/approve`, {}), e);
+                if (card.action === "resume") return boardAct(card, "Resume", () => api(`/api/tickets/${encodeURIComponent(card.id)}/resume`, {}), e);
+                if (card.action === "stop") return boardAct(card, "Stop", () => api(`/api/tickets/${encodeURIComponent(card.id)}/stop`, {}), e);
+                if (card.action === "review" || card.action === "re-review") return run();
+                return boardAct(card, "Run", () => api(`/api/tickets/${encodeURIComponent(card.id)}/start`, { gate: false, fresh: false }), e);
+              },
+            }, card.actionLabel),
+          ),
+        );
+      }
+      function drawBoard() {
+        if (!boardData) return;
+        const f = boardFilter();
+        const cards = boardData.columns.flatMap((c) => c.cards);
+        const assignees = [...new Set(cards.map((c) => c.assignee).filter(Boolean))].sort();
+        const sel = B("assignee");
+        const cur = sel.value;
+        sel.replaceChildren(el("option", { value: "" }, "All assignees"), ...assignees.map((a) => el("option", { value: a, selected: a === cur }, a)));
+        if (cur && !assignees.includes(cur)) sel.value = "";
+        const cols = boardData.columns.map((col) => {
+          let list = col.cards.filter((c) => boardMatches(c, f));
+          if (f.sort === "state") list = [...list].sort((a, b) => a.state.localeCompare(b.state) || b.updated - a.updated);
+          else if (f.sort === "opened") list = [...list].sort((a, b) => b.age - a.age);
+          return { ...col, cards: list };
+        });
+        B("note").textContent = `${cards.length} card(s) across ${boardData.columns.length} columns. PRs ${boardData.columns.reduce((n, c) => n + c.cards.filter((x) => x.kind === "pr").length, 0)}.`;
+        $("n-board").textContent = String(cards.filter((c) => c.column !== "done" && c.column !== "canceled").length);
+        $("board-columns").replaceChildren(...cols.map((col) =>
+          el("div", { class: "board-col", "data-column": col.id },
+            el("div", { class: "board-col-head" }, el("span", {}, col.title), el("span", { class: "chip muted count" }, String(col.cards.length))),
+            el("div", { class: "board-cards" }, ...(col.cards.length ? col.cards.map((c) => boardCard(c)) : [el("div", { class: "board-empty" }, "Nothing here")])),
+          ),
+        ));
+        const footer = B("footer");
+        footer.textContent = boardData.columns.map((c) => `${c.title}: ${c.description}`).join(" | ");
+      }
+      for (const id of ["q", "state", "source", "assignee", "type", "sort"]) {
+        const node = B(id);
+        if (boardPrefs[id] !== undefined) node.value = boardPrefs[id];
+        node.addEventListener(id === "q" ? "input" : "change", () => { saveBoardPrefs(); drawBoard(); });
+      }
+      $("board-sync").addEventListener("click", (e) => boardAct({ kind: "pr" }, "Sync", () => api("/api/board/sync", {}), e));
+      $("board-mode-board").addEventListener("click", () => { $("board-mode-board").classList.add("on"); $("board-mode-list").classList.remove("on"); });
+      $("board-mode-list").addEventListener("click", () => { $("tabs").querySelector('[data-tab="runs"]')?.click(); });
+
       // ---- refresh ----
       // Never redraw under your cursor: a steer or an approval note you are typing stays.
       const typing = () =>
@@ -8785,6 +8997,7 @@
         drawSentry();
         drawRuns();
         drawSprint();
+        if (typeof scheduleBoard === "function") scheduleBoard();
         $("n-perf").textContent = String(
           overview.tickets.reduce(
             (n, t) =>

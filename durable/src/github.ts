@@ -5,6 +5,22 @@ import { run } from "./git.ts";
 export type InlineComment = { path: string; line: number; start_line?: number; body: string };
 export type MergeMethod = "merge" | "squash";
 export type MergeResult = { merged: boolean; sha?: string; message?: string };
+
+export type OpenPull = {
+	repo?: string;
+	number: number;
+	url: string;
+	title: string;
+	author?: string;
+	branch: string;
+	base: string;
+	headSha?: string;
+	age?: number;
+	draft: boolean;
+	reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
+	createdAt?: string;
+};
+export type PrReview = { verdict: "PASS" | "FIX"; body: string; comments: { path: string; line: number; start_line?: number; body: string }[]; headSha: string };
 export type CheckState = { name: string; bucket: "pass" | "fail" | "pending" | "skipping" };
 
 export interface GitHost {
@@ -20,21 +36,20 @@ export interface GitHost {
 	ready(worktree: string, pr: string): Promise<void>;
 	/** merged, closed or open, for gc. */
 	state(worktree: string, branch: string): Promise<"MERGED" | "CLOSED" | "OPEN" | null>;
+	/** Open PRs for the Work board and integrator, oldest first, optionally filtered by repo, label and drafts. */
+	listOpen?(cwd: string, options?: { repo?: string; label?: string; includeDrafts?: boolean }): Promise<OpenPull[]>;
+	/** CI checks for a PR review card and risk-gated auto-merge. */
+	checks?(worktree: string, pr: string): Promise<CheckState[]>;
 	/** The PR's state, merge commit, mergeability, head and review/comment bodies, or null. */
 	feedback(worktree: string, pr: string): Promise<{ state: "MERGED" | "CLOSED" | "OPEN"; comments: string[]; head: string | null; mergeCommit?: string | null; mergeable?: "MERGEABLE" | "CONFLICTING" | "UNKNOWN" } | null>;
-	/** Open PRs for the integrator, oldest first, filtered by label and (optionally) drafts. */
-	listOpen?(cwd: string, options?: { label?: string; includeDrafts?: boolean }): Promise<OpenPull[]>;
 	/** Merge a PR (never force): merge or squash; branch protection and required checks still apply. */
 	merge(worktree: string, pr: string, method: MergeMethod): Promise<MergeResult>;
-	/** CI checks for risk-gated auto-merge. */
-	checks?(worktree: string, pr: string): Promise<CheckState[]>;
 	/** Upload one image for the PR body (assets branch, separate from the PR branch) and return its URL. */
 	uploadImage?(worktree: string, pr: string, name: string, contentBase64: string, baseBranch: string): Promise<string | null>;
 	/** Remove uploaded screenshot assets when a PR is merged or closed. */
 	deleteAssets?(worktree: string, branch: string): Promise<void>;
 }
 
-export type OpenPull = { number: number; url: string; branch: string; base: string; title: string; draft: boolean; createdAt: string };
 
 async function gh(cwd: string, args: string[], input?: string): Promise<string> {
 	const r = await run("gh", args, { cwd, input, timeoutMs: 120_000 });
@@ -82,10 +97,23 @@ export class GitHubCli implements GitHost {
 	async ready(worktree: string, pr: string) {
 		await gh(worktree, ["pr", "ready", pr]);
 	}
+	async listOpen(worktree: string, options: { repo?: string } = {}): Promise<OpenPull[]> {
+		const r = await run("gh", ["pr", "list", ...(options.repo ? ["--repo", options.repo] : []), "--state", "open", "--limit", "100", "--json", "number,url,title,author,headRefName,baseRefName,headRefOid,createdAt,isDraft,reviewDecision"], { cwd: worktree, timeoutMs: 120_000 });
+		if (r.code !== 0) throw new Error(`gh pr list: ${(r.stderr || r.stdout).trim().slice(0, 500)}`);
+		const rows = JSON.parse(r.stdout || "[]") as { number: number; url: string; title: string; author?: { login?: string }; headRefName?: string; baseRefName?: string; headRefOid?: string; createdAt?: string; isDraft?: boolean; reviewDecision?: string }[];
+		const repo = options.repo ?? /github\.com[/:]([^/]+\/[^/]+?)(?:\.git)?$/.exec((await run("git", ["-C", worktree, "remote", "get-url", "origin"])).stdout.trim())?.[1] ?? "repo";
+		return rows.map((row) => ({
+			repo, number: row.number, url: row.url, title: row.title, author: row.author?.login ?? "unknown", branch: row.headRefName ?? "", base: row.baseRefName ?? "main",
+			headSha: row.headRefOid ?? "", age: row.createdAt ? Date.parse(row.createdAt) : Date.now(), draft: row.isDraft === true,
+			reviewDecision: row.reviewDecision === "APPROVED" || row.reviewDecision === "CHANGES_REQUESTED" || row.reviewDecision === "REVIEW_REQUIRED" ? row.reviewDecision : null,
+		}));
+
+	}
 	async merge(worktree: string, pr: string, method: MergeMethod): Promise<MergeResult> {
 		const r = await run("gh", ["pr", "merge", pr, method === "squash" ? "--squash" : "--merge"], { cwd: worktree, timeoutMs: 120_000 });
 		if (r.code === 0) return { merged: true };
 		return { merged: false, message: (r.stderr || r.stdout).trim().slice(0, 500) || "gh pr merge failed" };
+
 	}
 	async checks(worktree: string, pr: string): Promise<CheckState[]> {
 		const r = await run("gh", ["pr", "checks", pr, "--json", "name,bucket,state"], { cwd: worktree, timeoutMs: 120_000 });
@@ -125,25 +153,11 @@ export class GitHubCli implements GitHost {
 		if (m === null) return;
 		await run("git", ["-C", worktree, "push", "origin", "--delete", `factory-assets/${m[1]}`], { timeoutMs: 120_000 });
 	}
+
 	async state(worktree: string, branch: string) {
 		const r = await run("gh", ["pr", "view", branch, "--json", "state", "-q", ".state"], { cwd: worktree, timeoutMs: 120_000 });
 		const s = r.stdout.trim();
 		return r.code === 0 && (s === "MERGED" || s === "CLOSED" || s === "OPEN") ? s : null;
-	}
-	async listOpen(cwd: string, options: { label?: string; includeDrafts?: boolean } = {}): Promise<OpenPull[]> {
-		const args = ["pr", "list", "--state", "open", "--limit", "100", "--json", "number,url,headRefName,baseRefName,isDraft,createdAt,title"];
-		if (options.label) args.push("--label", options.label);
-		const out = await gh(cwd, args);
-		let rows: { number: number; url: string; headRefName: string; baseRefName: string; isDraft?: boolean; createdAt?: string; title?: string }[];
-		try {
-			rows = JSON.parse(out === "" ? "[]" : out) as typeof rows;
-		} catch {
-			throw new Error("gh pr list returned invalid JSON");
-		}
-		return rows
-			.filter((row) => options.includeDrafts === true || row.isDraft !== true)
-			.map((row) => ({ number: row.number, url: row.url, branch: row.headRefName, base: row.baseRefName, title: row.title ?? `PR #${row.number}`, draft: row.isDraft === true, createdAt: row.createdAt ?? "" }))
-			.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.number - b.number);
 	}
 	async feedback(worktree: string, pr: string) {
 		const r = await run("gh", ["pr", "view", pr, "--json", "state,comments,reviews,headRefOid,mergeCommit,mergeable"], { cwd: worktree, timeoutMs: 120_000 });

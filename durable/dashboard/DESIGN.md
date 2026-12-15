@@ -169,3 +169,11 @@ Each row says which shadcn component the class stands for, so a future port is m
 - Do not rename ids or classes the script uses (`#tabs`, `#main.open`, `.act`, `.chip`, `.live`, `n-*`, `stat-*`) without changing the script.
 
 To move to React and the real shadcn components: add a Vite app next to `index.html`, run `npx shadcn@latest init`, build to static files, and let `server.ts` serve them with the token injected into a `<meta>` tag (the CSP would drop `'unsafe-inline'` for scripts in the process). Docker and CI then need a Node build step. The class-to-component table in section 7 is the porting map; the status table in section 7 becomes one `StatusBadge` component. The installed shadcn skill only activates once a `components.json` exists, so it starts helping at that point.
+
+
+## Work board
+
+The **Board** view (sidebar `data-tab="board"`, `GET /api/board`) is a horizontal rail of columns mapped on the server from `PHASES` in `durable/src/board.ts`:
+Intake (`queued`), Triage (only when a triage phase exists), Planning (`fetch`, `models`, `worktree`, `spec`, `plan`, `post-spec`, `gate`), Building (`setup` through `pr`), Review (`review`, `fix`, `push-fix`, `pr-summary-2`, `judge`, `report`, `in_review` tickets and PR review cards), Done (merged/closed work and PRs) and Canceled (stopped work, closed PRs). `columnForTicket` applies the state rules in one place; the client only renders the payload.
+
+Components reuse the existing tokens: each column is a dashed `--muted` rail with a dashed `--border`, and each card is `.board-card` with `.card` surfaces, `.chip` badges (`run`, `warn`, `bad`, `ok`), one primary `.act` action, and destructive/warning/success borders for blocked, paused/waiting and done cards. The header carries a Board/List segmented control (List opens the existing Factory runs table), search, state/source/assignee/type filters, sort, and filter persistence in `localStorage` (`sf.board`). Live updates come from the existing `/api/stream` overview event, debounced and skipped while a field is focused; reduced-motion rules apply to the live dot. Columns are 308px and scroll horizontally; below 760px they are 82vw.

@@ -197,11 +197,13 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 		const [, area, key, action] = parts;
 
 		if (method === "GET" && area === "overview") return json(res, 200, await overview());
+		if (method === "GET" && area === "board") return json(res, 200, await factory.board());
 		if (method === "GET" && area === "lifecycle") return json(res, 200, await factory.lifecycleView());
 		if (method === "POST" && area === "triggers" && key !== undefined && action === "run") {
 			await body(req);
 			return json(res, 200, await factory.runTrigger(id(key), "dashboard").catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
 		}
+
 		// Onboarding: the setup and its checks. Secrets leave as a mask only.
 		if (area === "setup" && method === "GET") return json(res, 200, await setupView(factory.deps.config));
 		if (area === "setup" && key === "test" && method === "POST") {
@@ -417,6 +419,14 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 				}
 				if (action === "resume") return json(res, 200, await factory.resume(ticketId).catch(conflict));
 				if (action === "steer") return json(res, 200, await factory.steer(ticketId, str(input.text, "text")));
+			}
+		}
+		if (area === "board" && method === "POST") {
+			await body(req);
+			if (key === "sync" && action === undefined) return json(res, 200, await factory.syncBoardPrs());
+			if (key === "prs" && parts[4] !== undefined && parts[5] === "review") {
+				const item = await factory.reviewBoardPr(parts[4]).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); });
+				return json(res, 200, item);
 			}
 		}
 		if (area === "sentry" && method === "POST") {

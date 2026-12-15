@@ -143,6 +143,9 @@ export type Ticket = {
 	attachments?: TicketAttachment[];
 	/** Who asked for a prompt ticket, when known. */
 	requester?: string;
+	/** Board metadata: source kind, assignee and requester (old tickets may omit them). */
+	origin?: "clickup" | "sentry" | "prompt" | "github" | null;
+	assignee?: string | null;
 	/** The approval (its time) whose spec.md and plan.md are attached to the tracker's ticket. */
 	attachedApproval?: number | null;
 	/** The approval (its time) whose note the spec writer and the planner applied. */

@@ -105,6 +105,17 @@ export class FakeTracker implements Tracker {
 
 export class FakeGitHost implements GitHost {
 	readonly log: string[] = [];
+	openPrs: import("../src/github.ts").OpenPull[] = [];
+	readonly openLog: { label?: string; includeDrafts?: boolean }[] = [];
+	async listOpen(_cwd: string, options: { label?: string; includeDrafts?: boolean } = {}) {
+		this.openLog.push(options);
+		return this.openPrs.filter((pr) => options.includeDrafts === true || !pr.draft);
+	}
+	checkStates: { name: string; bucket: "pass" | "fail" | "pending" | "skipping" }[] = [];
+	async checks() {
+		return this.checkStates;
+	}
+	reviewFails = false;
 	private prs = new Map<string, string>();
 	/** The body each PR was opened with, by URL. */
 	readonly bodies = new Map<string, string>();
@@ -137,7 +148,10 @@ export class FakeGitHost implements GitHost {
 		this.prComments.push({ pr, body });
 		this.log.push(`comment ${pr} ${body.split("\n").at(-2) ?? ""}`.trim());
 	}
-	async review(_w: string, pr: string, _commit: string, _body: string, comments: readonly { path: string; line: number }[]) {
+	readonly prReviews: { pr: string; commit: string; body: string; comments: { path: string; line: number; start_line?: number; body: string }[] }[] = [];
+	async review(_w: string, pr: string, commit: string, body: string, comments: readonly { path: string; line: number; start_line?: number; body: string }[]) {
+		if (this.reviewFails) throw new Error("one line is outside the diff");
+		this.prReviews.push({ pr, commit, body, comments: [...comments] });
 		this.log.push(`review ${pr} ${comments.map((c) => `${c.path}:${c.line}`).join(" ")}`);
 	}
 	async ready(_w: string, pr: string) {
@@ -146,14 +160,6 @@ export class FakeGitHost implements GitHost {
 	async state(_worktree: string, branch: string) {
 		return this.states.get(branch) ?? null;
 	}
-	/** Open PRs the integrator sees (`listOpen`), and the calls it made. */
-	openPrs: { number: number; url: string; branch: string; base: string; title: string; draft: boolean; createdAt: string }[] = [];
-	readonly openLog: { label?: string; includeDrafts?: boolean }[] = [];
-	async listOpen(_cwd: string, options: { label?: string; includeDrafts?: boolean } = {}) {
-		this.openLog.push(options);
-		return this.openPrs.filter((pr) => options.includeDrafts === true || !pr.draft);
-
-	}
 	/** Merges requested through merge(); set to false to simulate a refused merge. */
 	mergeAllowed = true;
 	readonly mergeLog: string[] = [];
@@ -161,10 +167,6 @@ export class FakeGitHost implements GitHost {
 		this.mergeLog.push(`${pr} ${method}`);
 		if (!this.mergeAllowed) return { merged: false, message: "branch protection requires a review" };
 		return { merged: true, sha: "merge-sha" };
-	}
-	checkStates: { name: string; bucket: "pass" | "fail" | "pending" | "skipping" }[] = [];
-	async checks() {
-		return this.checkStates;
 	}
 	readonly uploaded: { pr: string; name: string; url: string }[] = [];
 	async uploadImage(_worktree: string, pr: string, name: string) {
