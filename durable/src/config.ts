@@ -68,6 +68,8 @@ export type Config = {
 	readonly sandboxImage: string;
 	readonly sandboxArgs: readonly string[];
 	readonly cacheVolume: string;
+	/** WARM_SETUP=1: run SETUP_CMD once for the base commit and seed new ticket worktrees from it. */
+	readonly warmSetup: boolean;
 	/** Where the codebase indexes live (state/index, inside the data folder every sandbox sees). */
 	readonly indexDir: string;
 	/** INDEX_AUTO=0: never refresh indexes in the background (the commands still work). */
@@ -202,6 +204,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		sandboxImage: env.SANDBOX_IMAGE || "software-factory",
 		sandboxArgs: list(env.SANDBOX_ARGS, /\s+/),
 		cacheVolume: env.CACHE_VOLUME ?? "factory-cache",
+		warmSetup: flag(env.WARM_SETUP, false),
 		indexDir: resolve(env.INDEX_DIR || join(dataDir, "state", "index")),
 		indexAuto: flag(env.INDEX_AUTO, true),
 		gcDays: num(env.GC_DAYS, 14, "GC_DAYS"),

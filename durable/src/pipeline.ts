@@ -47,6 +47,7 @@ import { askJev, describe, startIndex } from "./jev.ts";
 import { chain, family, type Lanes, modelName, parseModel, pickModel, plannedModels, withOverrides } from "./lanes.ts";
 import { buildPrompt, hasRole, STEP_EXTENSIONS } from "./roles.ts";
 import { steFaults, steRoles } from "./ste.ts";
+import { seedWorktreeFromWarm } from "./warm.ts";
 import { TicketGone, type Tracker } from "./tracker.ts";
 
 export type PipelineDeps = {
@@ -98,6 +99,8 @@ export type Checkpoint = {
 	repair?: { n: number; phase: Phase; kind: string; resume?: Step | null } | null;
 	/** Repairs so far in this run, per phase (MAX_REPAIRS each). */
 	repairs?: Record<string, number>;
+	/** The warm base key seeded into this ticket's worktree, so SETUP_CMD is skipped once. */
+	warmSeed?: string | null;
 };
 export type PipelineResult = { outcome: "in_review" | "draft" | "waiting" | "needs_input" | "blocked"; pr: string | null; reason: string | null };
 
@@ -1035,6 +1038,16 @@ export function createPipeline(deps: PipelineDeps) {
 			// Fresh: cut again from the base. If this phase runs twice (a crash before its checkpoint),
 			// nothing has happened in the new worktree yet, so cutting it again is harmless.
 			const how = await prepareWorktree(config.repo, config.base, ticket.branch!, ticket.worktree!, task.input.fresh);
+			let warmKey: string | null = null;
+			if (config.warmSetup && how === "new") {
+				const seed = await seedWorktreeFromWarm(config, ticket.worktree!, (line) => log(ticket, line));
+				if (seed !== null) {
+					warmKey = seed.key;
+					await note(runtime, context, ticket.id, { kind: "setup", text: `Warm base ${seed.key.slice(0, 10)} seeded this worktree: SETUP_CMD will be skipped` });
+				} else {
+					await note(runtime, context, ticket.id, { kind: "setup", level: "warn", text: "Warm base not used: normal SETUP_CMD will run" });
+				}
+			}
 			// Each backend repo on the same branch. One that cannot be cloned (no access, a typo) is skipped
 			// and said: a ticket that needs only REPO still runs.
 			const caches: string[] = [];
@@ -1076,18 +1089,22 @@ export function createPipeline(deps: PipelineDeps) {
 				// A worktree that is new or attached again lost what SETUP_CMD installed (node_modules, say):
 				// the resumed phase needs it, so the setup runs again before the jump.
 				if (how !== "kept" && config.setupCmd && resume.setupDone) {
-					await note(runtime, context, ticket.id, { kind: "run", text: `The worktree is ${how} again: SETUP_CMD runs again before the run continues` });
-					const code = await exec(ticket, config.setupCmd, "setup.log", context);
-					if (code !== 0) throw new Blocked(`SETUP_CMD failed (exit ${code}), see setup.log`);
+					if (warmKey !== null) {
+						await note(runtime, context, ticket.id, { kind: "run", text: `The worktree is ${how} again: warmed from ${warmKey.slice(0, 10)}, so SETUP_CMD is skipped` });
+					} else {
+						await note(runtime, context, ticket.id, { kind: "run", text: `The worktree is ${how} again: SETUP_CMD runs again before the run continues` });
+						const code = await exec(ticket, config.setupCmd, "setup.log", context);
+						if (code !== 0) throw new Blocked(`SETUP_CMD failed (exit ${code}), see setup.log`);
+					}
 				}
 				log(ticket, `continues at ${resume.phase} (round ${resume.round}), where the last run stopped`);
 				await note(runtime, context, ticket.id, { kind: "run", text: `Continues at "${label(resume.phase)}", where the last run stopped` });
-				await advance(task, runtime, context, { ...resume, step: null, stepHead: null, polls: 0, freshDone: true });
+				await advance(task, runtime, context, { ...resume, step: null, stepHead: null, polls: 0, freshDone: true, ...(how === "kept" ? {} : { warmSeed: warmKey }) });
 				return;
 			}
 			const build = task.input.build || ticket.approved !== null;
 			if (build && !(await exists(join(ticket.run!, "spec.md")))) throw new Blocked("no spec.md in the run folder: run the spec stage first");
-			await advance(task, runtime, context, { phase: build ? "setup" : "spec", polls: 0 });
+			await advance(task, runtime, context, { phase: build ? "setup" : "spec", polls: 0, warmSeed: warmKey });
 		},
 		spec: async (task, runtime, context) => {
 			const before = await ticketOf(task, runtime, context);
@@ -1216,8 +1233,13 @@ export function createPipeline(deps: PipelineDeps) {
 				}, context);
 			}
 			if (config.setupCmd && !task.state.checkpoint.setupDone) {
-				const code = await exec(ticket, config.setupCmd, "setup.log", context);
-				if (code !== 0) throw new Blocked(`SETUP_CMD failed (exit ${code}), see setup.log`);
+				const warmSeed = task.state.checkpoint.warmSeed ?? null;
+				if (warmSeed !== null) {
+					await note(runtime, context, ticket.id, { kind: "setup", text: `SETUP_CMD skipped: warm base ${warmSeed.slice(0, 10)} seeded this worktree` });
+				} else {
+					const code = await exec(ticket, config.setupCmd, "setup.log", context);
+					if (code !== 0) throw new Blocked(`SETUP_CMD failed (exit ${code}), see setup.log`);
+				}
 			}
 			await advance(task, runtime, context, { phase: "verify-base", setupDone: true });
 		},
