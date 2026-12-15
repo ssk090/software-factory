@@ -21,6 +21,8 @@ export type SentryIssue = {
 	firstSeen?: string;
 	lastSeen?: string;
 	permalink?: string;
+	release?: string;
+	lastRelease?: string;
 	project?: { slug?: string };
 };
 
@@ -94,6 +96,7 @@ export function toIssue(raw: SentryIssue): Omit<Issue, "gone" | "triage" | "tick
 		firstSeen: raw.firstSeen ?? "",
 		lastSeen: raw.lastSeen ?? "",
 		permalink: /^https?:\/\//.test(raw.permalink ?? "") ? raw.permalink! : "",
+		release: raw.release ?? raw.lastRelease ?? "",
 	};
 }
 

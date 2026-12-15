@@ -102,6 +102,19 @@ describe("server", { timeout: 60_000 }, () => {
 		assert.equal(reset.aliases.plan, "spec");
 	});
 
+	it("Decision ledger API lists, filters and exports JSONL, and retro reports RETRO=0", async () => {
+		const ledger = await (await fetch(`${url}/api/decisions?limit=5`)).json();
+		assert.ok(Array.isArray(ledger.records));
+		assert.equal(typeof ledger.total, "number");
+		const filtered = await (await fetch(`${url}/api/decisions?kind=route&limit=5`)).json();
+		assert.ok(filtered.records.every((d: { kind: string }) => d.kind === "route"));
+		const jsonl = await (await fetch(`${url}/api/decisions?format=jsonl&limit=3`)).text();
+		if (ledger.total > 0) assert.ok(jsonl.trim().split("\n").length <= 3);
+		const retro = await (await post("/api/retro", {})).json();
+		assert.equal(retro.skipped, true);
+		assert.match(retro.reason, /RETRO=0/);
+	});
+
 	it("with Choose models on, the run waits at Select models with your model, then goes on", async () => {
 		await post("/api/tickets/T-7/start", { gate: true, pickModels: true });
 		const ticket = async () => (await (await fetch(`${url}/api/tickets/T-7`)).json()).ticket;

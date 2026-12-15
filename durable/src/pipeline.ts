@@ -33,6 +33,7 @@ import {
 import { backendCache, type BackendPr, backendsDir, backendTree, commitsAhead, plannedRepos, prepareBackend, pushBackend, uncommitted } from "./backends.ts";
 import type { Config } from "./config.ts";
 import { writeTicketContext } from "./context.ts";
+import { addDecisionOnce, type DecisionInput } from "./decisions.ts";
 import { addEvent, type JudgeReport, type Revision, StepDoc, type StepRecord, type StepUsage, type Ticket, TicketDoc, type TicketEvent, TicketIndex } from "./docs.ts";
 import { containerName, type EnvFactory, ensureContainer, removeContainer } from "./env.ts";
 import { branchName, cellEnv, currentBranch, type GitIdentity, freezeTests, git, gitOk, head, prepareWorktree, push, run, testsKept, writeGuardHooks } from "./git.ts";
@@ -296,13 +297,14 @@ export function createPipeline(deps: PipelineDeps) {
 		ticket.updated = Date.now();
 	};
 	/** Commit the next checkpoint (merged over the current one), with ticket changes, atomically. */
-	const advance = (task: T, runtime: R, context: Context, next: Partial<Checkpoint>, edit?: Edit) =>
+	const advance = (task: T, runtime: R, context: Context, next: Partial<Checkpoint>, edit?: Edit, decision?: { key: string; input: (ticket: Ticket) => Omit<DecisionInput, "ticket" | "run" | "phase"> }) =>
 		runtime.commit(async (tx, current) => {
 			const was = current.state.checkpoint;
 			const checkpoint = { ...was, ...next };
 			// A new phase starts without a step (and so does a new round of the same agent).
 			const entering = checkpoint.phase !== was.phase || checkpoint.round !== was.round;
 			if (entering) Object.assign(checkpoint, { step: null, stepHead: null });
+			let snapshot = null as Ticket | null;
 			await editTicket(tx, task.input.ticketId, (ticket) => {
 				ticket.phase = checkpoint.phase;
 				// Where a later run continues if this one is stopped or blocked.
@@ -310,7 +312,12 @@ export function createPipeline(deps: PipelineDeps) {
 				const rounds = checkpoint.round > 1 && (checkpoint.phase === "review" || checkpoint.phase === "fix" || checkpoint.phase === "code");
 				if (entering) addEvent(ticket, { kind: "phase", text: `${label(checkpoint.phase)}${rounds ? ` (round ${checkpoint.round})` : ""}` });
 				edit?.(ticket);
+				snapshot = ticket;
 			});
+			if (decision !== undefined && snapshot !== null) {
+				const snap = snapshot as Ticket;
+				await addDecisionOnce(tx, { ticket: snap.id, run: snap.run, phase: snap.phase, ...decision.input(snap) }, decision.key);
+			}
 			return { status: "running", checkpoint };
 		}, context);
 	const finish = async (task: T, runtime: R, context: Context, result: PipelineResult, edit: Edit) => {
@@ -648,10 +655,13 @@ export function createPipeline(deps: PipelineDeps) {
 		// What the step got, for the scoreboard: a prompt or model change is then a different attempt.
 		const promptHash = createHash("sha256").update(prompt).digest("hex").slice(0, 12);
 		await runtime.commit(async (tx) => {
+			let laneNames: string[] = [];
 			await editTicket(tx, ticket.id, (t) => {
 				const record = t.steps.find((s) => s.name === name);
 				if (record !== undefined) Object.assign(record, { promptHash, skills });
+				laneNames = record?.lane ?? [];
 			});
+			await addDecisionOnce(tx, { ticket: ticket.id, run: ticket.run, step: name, phase: ticket.phase, actor: `agent:${step.role}`, kind: "model", decision: step.model, summary: `${name} on ${step.model} (${promptHash})`, evidence: { file: `steps/${name}` }, model: step.model, promptHash, skills, lane: laneNames }, `model:${ticket.id}:${name}`);
 			return undefined;
 		}, context);
 		const submission = await handle.submit({ type: "input", content: prompt, requestId: `step:${name}` }, context);
@@ -1011,6 +1021,7 @@ export function createPipeline(deps: PipelineDeps) {
 						t.route = { start, jev };
 						addEvent(t, { kind: "models", text: `${jev === null ? "Default models (no Jev)" : `Jev: ${jev}, so each chain starts at entry ${start}`}. ${list}` });
 					});
+					await addDecisionOnce(tx, { ticket: ticket.id, run: ticket.run, step: null, phase: "models", actor: "factory", kind: "route", decision: `start ${start}`, summary: `${jev === null ? "No Jev" : `Jev: ${jev}`}, start ${start}: ${list}`, evidence: { file: "route.log" } }, `route:${ticket.id}`);
 					return undefined;
 				}, context);
 				await appendFile(join(ticket.run!, "route.log"), `${new Date().toISOString()} models: ${jev ?? "no Jev"}, start ${start}: ${list}\n`);
@@ -1163,10 +1174,13 @@ export function createPipeline(deps: PipelineDeps) {
 			}
 			if (ticket.approved === null && ticket.autoApprove === true) {
 				await runtime.commit(async (tx) => {
+					let at = Date.now();
 					await editTicket(tx, ticket.id, (t) => {
-						t.approved ??= { at: Date.now(), note: "" };
+						t.approved ??= { at, note: "" };
+						at = t.approved.at;
 						addEvent(t, { kind: "gate", text: "Spec approved automatically (auto-approve is on)" });
 					});
+					await addDecisionOnce(tx, { ticket: ticket.id, run: ticket.run, step: null, phase: "gate", actor: "factory", kind: "approve", decision: "approved", summary: "Spec approved automatically (auto-approve)", evidence: { file: "spec.md" } }, `approve:${ticket.id}:${at}`);
 					return undefined;
 				}, context);
 				ticket = await ticketOf(task, runtime, context);
@@ -1175,10 +1189,13 @@ export function createPipeline(deps: PipelineDeps) {
 				const status = await tracker.info(ticket.id).then((i) => i.status, () => "");
 				if (status.toLowerCase() === config.statuses.approved.toLowerCase()) {
 					await runtime.commit(async (tx) => {
+						let at = Date.now();
 						await editTicket(tx, ticket.id, (t) => {
-							t.approved ??= { at: Date.now(), note: "" };
+							t.approved ??= { at, note: "" };
+							at = t.approved.at;
 							addEvent(t, { kind: "gate", text: `Spec approved: the ticket was moved to ${config.statuses.approved}` });
 						});
+						await addDecisionOnce(tx, { ticket: ticket.id, run: ticket.run, step: null, phase: "gate", actor: "tracker", kind: "approve", decision: "approved", summary: `Ticket moved to ${config.statuses.approved}`, evidence: { file: "spec.md" } }, `approve:${ticket.id}:${at}`);
 						return undefined;
 					}, context);
 					ticket = await ticketOf(task, runtime, context);
@@ -1395,7 +1412,7 @@ export function createPipeline(deps: PipelineDeps) {
 				addEvent(t, { kind: "pr", text: `${t.pr === null ? "Draft PR opened" : "PR"}: ${pr} (branch ${t.branch} pushed)` });
 				if (assigned) addEvent(t, { kind: "pr", text: assigned, ...(assigned.startsWith("Could not") ? { level: "warn" as const } : {}) });
 				t.pr = pr;
-			});
+			}, { key: `pr:${ticket.id}:${pr}`, input: () => ({ step: null, actor: "factory", kind: "merge", decision: "opened", summary: `Draft PR ${pr} opened on ${ticket.branch}`, evidence: { pr } }) });
 		},
 			review: async (task, runtime, context) => {
 			const round = task.state.checkpoint.round;
@@ -1426,7 +1443,7 @@ export function createPipeline(deps: PipelineDeps) {
 				const end = verdict === "FIX" && last ? ` (no rounds left: MAX_REVIEW_ROUNDS=${config.maxReviewRounds})` : "";
 				addEvent(t, { kind: "review", level: verdict === "PASS" ? "info" : "warn", text: `Review ${round}: ${verdict}${end}; posted on the PR${posted}` });
 				if (conflict !== null) addEvent(t, { kind: "review", level: "warn", text: `Review ${round}: ${conflict}` });
-			});
+			}, { key: `verdict:${ticket.id}:${round}`, input: (t) => ({ step: latestDone(t, "review")?.name ?? null, actor: "agent:review", kind: "verdict", decision: verdict, summary: (conflict ? `${verdict}: ${conflict}` : review.split("\n").find((l) => l.trim() !== "") ?? `Review ${round}: ${verdict}`).slice(0, 400), evidence: { file, pr: t.pr }, model: latestDone(t, "review")?.model ?? null }) });
 		},
 		fix: async (task, runtime, context) => {
 			const round = task.state.checkpoint.round;
@@ -1498,7 +1515,7 @@ export function createPipeline(deps: PipelineDeps) {
 			await advance(task, runtime, context, { phase: "report", step: null }, (t) => {
 				t.judge = judge;
 				addEvent(t, judge ? { kind: "review", text: `Judge: ${judge.score}/5. ${judge.summary}`.slice(0, 400) } : { kind: "review", level: "warn", text: `Judge skipped (best effort${skipped === "" ? "" : `: ${skipped.slice(0, 300)}`})` });
-			});
+			}, { key: `judge:${ticket?.id ?? task.input.ticketId}`, input: (t) => ({ step: latestDone(t, "judge")?.name ?? null, actor: "agent:judge", kind: "judge", decision: judge ? String(judge.score) : "skipped", summary: judge ? `${judge.score}/5: ${judge.summary}` : `Judge skipped: ${skipped || "no report"}`, evidence: { file: "judge.txt" }, model: latestDone(t, "judge")?.model ?? null }) });
 		},
 		report: async (task, runtime, context) => {
 			const ticket = await ticketOf(task, runtime, context);
@@ -1589,7 +1606,7 @@ export function createPipeline(deps: PipelineDeps) {
 		// The phase's own finished step (the coder's) is kept: after the repair it is not run again.
 		await advance(task, runtime, context, { repair: { n, phase, kind: error.kind, resume: cp.step }, repairs: { ...repairs, [phase]: tries }, step: null }, (t) => {
 			addEvent(t, { kind: "repair", level: "warn", text: `Coordinator called (${tries}/${config.maxRepairs} for "${label(phase)}"): ${error.message}` });
-		});
+		}, { key: `repair:${ticket.id}:${n}`, input: () => ({ step: `coordinate-${n}`, actor: "factory", kind: "repair", decision: error.kind, summary: error.message, evidence: { file: `failure-${n}.md` } }) });
 		return true;
 	};
 	/** The coordinator's step, then its checks; the failed phase runs again after it. */
@@ -1618,7 +1635,7 @@ export function createPipeline(deps: PipelineDeps) {
 		const summary = (report.split("\n").find((l) => l.trim() !== "")?.trim() ?? "no report").replace(/[.\s]+$/, "");
 		await advance(task, runtime, context, { repair: null, step: rep.resume ?? null }, (t) => {
 			addEvent(t, { kind: "repair", text: `Coordinator: ${redact(summary).text.slice(0, 300)}. "${label(rep.phase)}" runs again` });
-		});
+		}, { key: `coordinator:${ticket.id}:${rep.n}`, input: () => ({ step: `coordinate-${rep.n}`, actor: "agent:coordinate", kind: "repair", decision: lesson === "" || /^none\.?$/i.test(lesson) ? "no-lesson" : "lesson", summary: redact(summary).text.slice(0, 500), evidence: { file: `repair-${rep.n}.md` } }) });
 	};
 
 	/** Every phase: a Blocked error (or any other failure) blocks the ticket instead of faulting the task. */
@@ -1668,12 +1685,16 @@ export function createPipeline(deps: PipelineDeps) {
 		const container_ = container(await ticketOf(task as T, runtime as R, context));
 			if (container_ !== null) await removeContainer(container_);
 			await runtime.commit(async (tx) => {
+				let stopSnapshot = null as Ticket | null;
 				await editTicket(tx, task.input.ticketId, (t) => {
 					t.state = "stopped";
 					t.slot = null;
 					t.paused = null;
 					addEvent(t, { kind: "control", level: "warn", text: "Stopped" });
+					stopSnapshot = t;
 				});
+				const snap = stopSnapshot as Ticket | null;
+				if (snap !== null) await addDecisionOnce(tx, { ticket: snap.id, run: snap.run, step: snap.steps.findLast((s) => s.status === "running")?.name ?? null, phase: snap.phase, actor: "you", kind: "stop", decision: "stopped", summary: "Ticket stopped", evidence: {} }, `stop:${snap.id}:${task.id}`);
 				return { status: "terminal", outcome: { status: "aborted" } };
 			}, context);
 		},

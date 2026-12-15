@@ -107,6 +107,8 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.banner` | Alert (warning) | the budget is spent; above everything on the page |
 | `.notice` | Alert (warning), inline | the ticket is paused, why, and what happens next |
 | `.chip.sm` | Badge, small | inside dense rows (steps, log levels) |
+| `#tab-decisions` | Card + Table + Inputs + Select + Pre | the global decision ledger: filters (ticket, actor, kind, search), newest-first table, JSONL export and a detail pre on row click |
+| Sentry incident line | muted/error text + Buttons | suggested incident link summary with **Confirm cause** / **Dismiss cause**; ticket detail shows the confirmed/suggested link |
 
 ### Status vocabulary
 | Ticket state | Badge | Text |

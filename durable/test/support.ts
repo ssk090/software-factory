@@ -139,22 +139,24 @@ export class FakeGitHost implements GitHost {
 	async ready(_w: string, pr: string) {
 		this.log.push(`ready ${pr}`);
 	}
-	async state() {
-		return null;
+	async state(_worktree: string, branch: string) {
+		return this.states.get(branch) ?? null;
 	}
 	/** PR feedback per URL, and the calls to feedback(). */
-	readonly prFeedback = new Map<string, { state: "MERGED" | "CLOSED" | "OPEN"; comments: string[]; head?: string }>();
+	readonly prFeedback = new Map<string, { state: "MERGED" | "CLOSED" | "OPEN"; comments: string[]; head?: string; mergeCommit?: string }>();
+	/** PR states by branch or URL for `state()` (gc/retro). */
+	readonly states = new Map<string, "MERGED" | "CLOSED" | "OPEN">();
 	readonly feedbackLog: string[] = [];
 	async feedback(_w: string, pr: string) {
 		this.feedbackLog.push(pr);
 		const found = this.prFeedback.get(pr);
-		return found === undefined ? null : { ...found, head: found.head ?? null };
+		return found === undefined ? null : { ...found, head: found.head ?? null, mergeCommit: found.mergeCommit ?? null };
 	}
 }
 
 export const lanes: Lanes = {
 	lanes: { spec: ["faux/faux-1"], code: ["faux/faux-1"], review: ["faux/other-1"], judge: ["faux/other-1"] },
-	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review" },
+	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review", retro: "spec" },
 };
 
 const text = (message: Message | undefined) =>
@@ -197,6 +199,8 @@ export type Behaviour = {
 
 	/** Raw content of judge.json (a test of the judge's parser). */
 	judgeRaw?: string;
+	/** Bash the retro agent runs in the retro worktree (edit skills/agents and commit). */
+	retroScript?: string;
 };
 
 /**
@@ -292,6 +296,7 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			const verdict = round === 1 ? 'P1 x\nVERDICT: FIX\n' : 'VERDICT: PASS\n';
 			return bash(`${behaviour.reviewBash ? `${behaviour.reviewBash}; ` : ""}printf '%s' '${inline}' > ${run}/review-${round}.comments.json && printf '${verdict}' > ${run}/review-${round}.md`);		}
 		if (prompt.includes("# Agent: fixer")) return bash(`echo fix >> file.txt && git commit -qam "fix"`);
+		if (prompt.includes("# Agent: retro")) return bash(behaviour.retroScript ?? "true");
 		if (prompt.includes("# Agent: judge")) {
 			if (behaviour.judgeRaw !== undefined) return write(`${run}/judge.json`, behaviour.judgeRaw);
 			return write(`${run}/judge.json`, JSON.stringify({ score: 4, summary: "done", criteria: [{ id: "AC-1", text: "it works", status: "met", evidence: "ac1.test" }], spec_gaps: [], hallucinations: [], out_of_scope: [], prompt_suggestions: [{ agent: "code", problem: "thin tests", suggestion: "run the full suite before you commit" }] }));

@@ -226,6 +226,32 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			else await saveAgent(factory.deps.config, { role, prompt: input.prompt, skills: input.skills, cloneFrom: input.cloneFrom }).catch(bad);
 			return json(res, 200, { agents: (await setupView(factory.deps.config)).agents });
 		}
+		if (method === "GET" && area === "decisions") {
+			const numParam = (name: string) => {
+				const raw = url.searchParams.get(name);
+				if (raw === null || raw === "") return undefined;
+				const n = Number(raw);
+				return Number.isFinite(n) ? n : undefined;
+			};
+			const filter = {
+				ticket: url.searchParams.get("ticket") ?? undefined,
+				actor: url.searchParams.get("actor") ?? undefined,
+				kind: url.searchParams.get("kind") ?? undefined,
+				model: url.searchParams.get("model") ?? undefined,
+				q: url.searchParams.get("q") ?? undefined,
+				from: numParam("from"), to: numParam("to"), limit: numParam("limit"), offset: numParam("offset"),
+			};
+			if (url.searchParams.get("format") === "jsonl") {
+				res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store" });
+				res.end(await factory.decisionsJsonl(filter));
+				return;
+			}
+			return json(res, 200, await factory.decisions(filter));
+		}
+		if (method === "POST" && area === "retro") {
+			await body(req);
+			return json(res, 200, await factory.runRetro().catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
+		}
 		if (method === "GET" && area === "performance") return json(res, 200, await performance());
 		if (method === "GET" && area === "scoreboard") return json(res, 200, await factory.scoreboard());
 		if (method === "GET" && area === "stream") return state(res, url);
@@ -305,8 +331,14 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			}
 		}
 		if (area === "sentry" && method === "POST") {
-			await body(req);
+			const input = await body(req);
 			if (key === "sync" && action === undefined) return json(res, 200, await factory.syncSentry());
+			if (key !== undefined && action === "incident") {
+				const by = typeof input.by === "string" ? input.by : "you";
+				if (input.action === "confirm") return json(res, 200, await factory.confirmIncident(id(key), by).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
+				if (input.action === "dismiss") return json(res, 200, await factory.dismissIncident(id(key), by).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
+				throw new HttpFail(400, "action must be confirm or dismiss");
+			}
 			if (key !== undefined && action === "fix") return json(res, 200, await factory.fixIssue(id(key)));
 			if (key !== undefined && action === "dismiss") return json(res, 200, (await factory.triage(id(key), "dismissed"), { ok: true }));
 			if (key !== undefined && action === "restore") return json(res, 200, (await factory.triage(id(key), "new"), { ok: true }));
@@ -375,12 +407,13 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 	const ticketDetail = async (ticketId: string) => {
 		const ticket = await factory.ticket(ticketId);
 		if (ticket === undefined) return null;
+		const incident = Object.values((await factory.inbox()).issues).find((i) => i.incident?.ticketId === ticket.id)?.incident ?? null;
 		const files: Record<string, string | null> = {};
 		const logs = ["route.log", "guard.log", "skills.log", "setup.log", "test-red.log", ...ticket.verify.map((v) => v.log), "pre-push.log"];
 		for (const name of ["spec.md", "plan.md", "tests.md", "blocked.md", "verify-failed.md", "judge.txt", ...new Set([...ticket.reviews.map((r) => r.file), ...(ticket.steps ?? []).filter((s) => s.role === "review").map((s) => `review-${s.round}.md`)]), ...logs]) files[name] = await runFile(ticket, name);
 		// A running step's usage so far (an ended step carries its own).
 		const steps = await Promise.all((ticket.steps ?? []).map(async (s) => (s.usage == null ? { ...s, usage: await factory.stepUsage(s.conversationId) } : s)));
-		return { ticket: { ...ticket, steps, events: ticket.events ?? [], paused: ticket.paused ?? null }, files, phases: PHASES };
+		return { ticket: { ...ticket, steps, events: ticket.events ?? [], paused: ticket.paused ?? null }, files, phases: PHASES, incident };
 	};
 	/**
 	 * The dashboard's state as server-sent events: the overview, and the ticket named by ?ticket=,
