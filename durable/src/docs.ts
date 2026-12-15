@@ -152,6 +152,8 @@ export type Ticket = {
 	modelsChosen?: boolean;
 	/** What happened, oldest first (at most MAX_EVENTS). Tickets from before events have none. */
 	events: TicketEvent[];
+	/** The validated machine report of each stage step, by step name (handoffs.ts). */
+	handoffs?: Record<string, JsonObject>;
 	created: number;
 	updated: number;
 };

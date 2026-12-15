@@ -14,5 +14,8 @@ Do this:
 3. Do not change code or tests. Do not add new doc files unless the repo clearly expects one.
 4. If you changed docs, commit them with the ticket ID in the message. Never push. Stay on the current branch.
 5. Write RUN_DIR/docs.md: the files you changed, or "No docs change needed:" and the reason.
+   Also write RUN_DIR/docs-report.json, valid JSON object only:
+   `{"status": "UPDATED|NONE", "summary": "one line", "filesChanged": ["path", ...]}`
+   The factory validates it before the PR summary; a schema fault returns it to you once with the exact faults, then blocks the ticket.
 
 Reply with one short line when done.

@@ -23,4 +23,8 @@ Do this:
    - Each entry: `{"path": "<repo-relative path>", "line": <line in the new file>, "body": "<markdown>"}`, and `"start_line": <n>` for a range. Every line must be inside a diff hunk of the new code: check with `git diff -U0 origin/<base>...HEAD -- <path>`.
    - Body: start with `🔴 issue (blocking):`, `🟡 issue:` or `❓ question:`, then one bold line that states the defect, the failure scenario in one or two sentences, and the fix. When the fix is a few lines inside the anchored lines, give it as a GitHub suggestion block (` ```suggestion ` ... ` ``` `) holding the exact replacement for lines start_line..line, so the author can apply it in one click. Use the review skill's posting rules when it has them.
 
+7. Write RUN_DIR/review-report.json next to review-<ROUND>.md, valid JSON object only:
+   `{"verdict": "PASS|FIX", "findings": [{"severity": "P1|P2|P3", "text": "..."}], "comments": [...]}`
+   `verdict` matches the last line of review-<ROUND>.md, `findings` lists each finding with its severity, and `comments` is the same array as review-<ROUND>.comments.json. The factory validates it before it posts the review and advances; a schema fault returns it to you once with the exact faults, then blocks the ticket.
+
 Reply with one short line when done.
