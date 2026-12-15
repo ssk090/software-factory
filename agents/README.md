@@ -12,6 +12,7 @@ conversation when the factory runs again.
 | Agent | File | Reads | Writes |
 |---|---|---|---|
 | orchestrator | the pipeline task (code, not an LLM) | tracker, agent outputs | ticket status, comments, worktree, push, PR |
+| triage agent (optional, `TRIAGE=1`) | `triage.md` | ticket, comments, code | `triage.md` (type, risk, areas, questions; ends with STATUS: READY or NEEDS_INPUT) |
 | spec writer | `spec.md` | ticket, comments | `spec.md` (ends with STATUS: READY or NEEDS_INPUT) |
 | planner | `plan.md` | spec | `plan.md` (AC to test to code) |
 | test writer | `test.md` | spec, plan | failing tests committed first, `tests.md` |

@@ -154,7 +154,7 @@ export class FakeGitHost implements GitHost {
 
 export const lanes: Lanes = {
 	lanes: { spec: ["faux/faux-1"], code: ["faux/faux-1"], review: ["faux/other-1"], judge: ["faux/other-1"] },
-	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review" },
+	aliases: { plan: "spec", test: "code", docs: "code", "pr-summary": "code", fix: "code", coordinate: "code", runtime: "review", triage: "review" },
 };
 
 const text = (message: Message | undefined) =>
@@ -197,6 +197,11 @@ export type Behaviour = {
 
 	/** Raw content of judge.json (a test of the judge's parser). */
 	judgeRaw?: string;
+
+	/** The triage agent's status (NEEDS_INPUT adds a blocking question). */
+	triageStatus?: "READY" | "NEEDS_INPUT";
+	/** The triage agent's reported type (default feature). */
+	triageType?: "bug" | "feature" | "chore";
 };
 
 /**
@@ -237,6 +242,11 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			return bash(`echo code >> file.txt && git add file.txt && git commit -qm "code after restart"`);
 		}
 		if (acted) return done(`Done (${messages.filter((m) => m.role === "toolResult").length} tool results).`);
+		if (prompt.includes("# Agent: triage")) {
+			const status = behaviour.triageStatus ?? "READY";
+			const type = behaviour.triageType ?? "feature";
+			return write(`${run}/triage.md`, `${status === "NEEDS_INPUT" ? "Which flow should win?" : "Add the requested behaviour."}\nType: ${type}\nRisk: low\nAreas: file.txt\nQuestions: ${status === "NEEDS_INPUT" ? "Which flow should win?" : "none"}\nSize: small\nSTATUS: ${status}\n`);
+		}
 		if (prompt.includes("# Agent: spec writer")) {
 			return write(`${run}/spec.md`, behaviour.badSpec ? "We are leveraging a robust approach in order to facilitate it.\nSTATUS: READY\n" : "AC-1: it works\nSTATUS: READY\n");
 		}

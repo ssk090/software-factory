@@ -91,6 +91,7 @@ export function addEvent(ticket: Ticket, event: Pick<TicketEvent, "kind" | "text
 export type TicketState =
 	| "queued" // waiting for a free slot (MAX_PARALLEL)
 	| "running"
+	| "waiting_triage" // triage READY; you accept it before the spec starts
 	| "waiting_approval" // spec posted; you approve on the dashboard or move the ticket to S_APPROVED
 	| "blocked" // failed or needs answers; `blocked` says why
 	| "in_review" // PR open for a human
@@ -145,7 +146,22 @@ export type Ticket = {
 	/** Your model for a role on this ticket (role -> "<provider>/<model>"): first in that role's chain. */
 	models?: Record<string, string>;
 	/** Jev's routing for this ticket: where each chain starts, and what Jev said (null: no Jev). */
-	route?: { start: number; jev: string | null } | null;
+	route?: { start: number; jev: string | null; family?: string | null; consequence?: number | null; complexity?: number | null } | null;
+	/** Ticket type from Jev or triage: bug, feature or chore (drives what phases apply). */
+	type?: "bug" | "feature" | "chore" | null;
+	/** Triage result, when the optional triage phase ran. */
+	triage?: {
+		status: "READY" | "NEEDS_INPUT" | null;
+		type: "bug" | "feature" | "chore" | null;
+		risk?: string | null;
+		accepted?: { at: number; by: string } | null;
+	} | null;
+	/** The scheduled trigger that made this ticket, if any. */
+	trigger?: { name: string; kind?: string; budgetUsd?: number; hash?: string; skipGate?: boolean } | null;
+	/** Optional per-ticket model spend cap in USD (0 or unset: none). */
+	budgetUsd?: number;
+	/** Accept a READY triage report without waiting for a person (ff run --yes, config). */
+	triageAutoAccept?: boolean;
 	/** The run waits at "Select models" until you confirm the models (the dashboard's switch). */
 	pickModels?: boolean;
 	/** You confirmed the models for this run. */
@@ -179,6 +195,9 @@ export const newTicket = (id: string): Ticket => ({
 	steps: [],
 	resume: null,
 	source: null,
+	type: null,
+	triage: null,
+	trigger: null,
 	paused: null,
 	events: [],
 	created: 0,

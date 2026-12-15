@@ -107,6 +107,8 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.banner` | Alert (warning) | the budget is spent; above everything on the page |
 | `.notice` | Alert (warning), inline | the ticket is paused, why, and what happens next |
 | `.chip.sm` | Badge, small | inside dense rows (steps, log levels) |
+| `#lifecycle-body` | Table + Card | read-only lifecycle phases (kind, roles, gate, autonomy) and scheduled triggers with Run now, under Settings |
+| waiting_triage card | Card + Alert | the triage report summary with **Accept and plan** (primary) and **Close** actions; ticket badge `triage ready: accept` |
 
 ### Status vocabulary
 | Ticket state | Badge | Text |

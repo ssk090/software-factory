@@ -28,9 +28,11 @@ import { ClickUp } from "./tracker.ts";
 const USAGE = `usage: ff <command>
   serve                      run the factory and its dashboard (DASH_HOST:DASH_PORT, default 127.0.0.1:8090)
   spec <ticket>              plan the spec, then wait for your approval (dashboard, ff approve, or S_APPROVED)
-  run <ticket> [--fresh] [--gate] [--build]
-                             the whole pipeline without the spec gate (--gate: with it; --build: from an approved spec)
+  run <ticket> [--fresh] [--gate] [--build] [--yes]
+                             the whole pipeline without the spec gate (--gate: with it; --build: from an approved spec; --yes: accept triage)
   approve <ticket> [note]    approve a spec; the note goes to the coder
+  accept <ticket>            accept a READY triage report so the spec starts
+  triggers [run <name>]      list scheduled triggers, or run one now
   steer <ticket> <message>   a message into the ticket's running agent step
   stop <ticket>              stop a ticket's pipeline (worktree and branch stay)
   pause <ticket>             pause a running ticket: it holds before its next phase and model request
@@ -138,7 +140,7 @@ async function serve(config: Config) {
 /** ff run / ff spec: through the serving factory, or hosted here until the ticket stops or waits. */
 async function runTicket(config: Config, args: string[], gate: boolean) {
 	const ref = ticketArg(args);
-	const options = { gate: gate || args.includes("--gate"), build: args.includes("--build"), fresh: args.includes("--fresh") };
+	const options = { gate: gate || args.includes("--gate"), build: args.includes("--build"), fresh: args.includes("--fresh"), yes: args.includes("--yes") };
 	if ((await server(config)) !== null) {
 		const r = await call<{ ticketId: string; started: boolean }>(config, `/api/tickets/${encodeURIComponent(ref)}/start`, options);
 		console.log(r.started ? `started ${ref}: follow it on the dashboard or with ff show ${ref}` : `${ref} is already running`);
@@ -340,6 +342,23 @@ async function main() {
 			const r = await call<{ step: string }>(config, `/api/tickets/${encodeURIComponent(ref)}/steer`, { text });
 			return console.log(`sent to ${r.step}`);
 		}
+		case "accept": {
+			const ref = ticketArg(args);
+			const t = await call<Ticket>(config, `/api/tickets/${encodeURIComponent(ref)}/accept-triage`, { by: "you" });
+			return console.log(`triage accepted for ${t.cid}: the spec starts`);
+		}
+		case "triggers": {
+			if (args[0] === "run") {
+				const name = args[1];
+				if (!name) fail("usage: ff triggers [run <name>]");
+				const r = await call<{ ticketId: string; url: string }>(config, `/api/triggers/${encodeURIComponent(name)}/run`, {});
+				return console.log(`trigger ${name} started ticket ${r.ticketId}: ${r.url}`);
+			}
+			const view = await readOnly(config, () => call<{ triggers: { name: string; kind: string; enabled: boolean; intervalSeconds: number; cron: string; maxPerDay: number; prompt: string; state: { lastRunAt: number; lastResult: string; lastError: string | null; day: string; count: number } | null }[] }>(config, "/api/lifecycle"), async (f) => f.lifecycleView());
+			if (view.triggers.length === 0) return console.log(`no triggers configured (set TRIGGERS_FILE)`);
+			for (const t of view.triggers) console.log(`  ${t.name.padEnd(18)} ${t.enabled ? "on " : "off"} ${t.kind.padEnd(7)} ${t.cron || `${t.intervalSeconds}s`}  cap ${t.maxPerDay}/day  ${t.state ? `${t.state.lastResult} (${t.state.day}, ${t.state.count})` : "never"}`);
+			return;
+		}
 		case "stop": {
 			const ref = ticketArg(args);
 			await call(config, `/api/tickets/${encodeURIComponent(ref)}/stop`, {});
@@ -443,8 +462,14 @@ async function main() {
 				await factory.close();
 			}
 		}
-		case "doctor":
+		case "doctor": {
+			const lifecycle = config.lifecycle;
+			console.log(`  ok    lifecycle: ${lifecycle.source} (${lifecycle.phases.length} phase(s), ${lifecycle.rules.length} rule(s))${config.triage ? ", triage on" : ""}`);
+			if (config.triggers.triggers.length > 0) console.log(`  ok    triggers: ${config.triggers.triggers.filter((t) => t.enabled).length} enabled of ${config.triggers.triggers.length} (${config.triggers.file})`);
+			else console.log("  warn  no triggers configured (set TRIGGERS_FILE)");
 			process.exitCode = await doctor(config);
+			return;
+		}
 			return;
 		case "health": {
 			// The container healthcheck: the factory serves and answers.

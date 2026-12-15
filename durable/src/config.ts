@@ -3,7 +3,9 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type BackendRepo, parseBackends } from "./backends.ts";
+import { loadLifecycle, phaseDef, type Lifecycle } from "./lifecycle.ts";
 import { type CatalogRepo, loadRepoCatalog } from "./repos.ts";
+import { loadTriggers, type TriggersConfig } from "./triggers.ts";
 
 export type Statuses = {
 	readonly todo: string;
@@ -40,6 +42,14 @@ export type Config = {
 	readonly graphContext: boolean;
 	/** CODE_REVIEW_GRAPH_CMD: the code-review-graph executable (default: on PATH). */
 	readonly graphCommand: string;
+	/** Lifecycle definition: phases, autonomy conditions, outcomes and event rules. */
+	readonly lifecycle: Lifecycle;
+	/** Scheduled triggers (TRIGGERS_FILE). */
+	readonly triggers: TriggersConfig;
+	/** Optional triage phase before spec (TRIAGE=1 or enabled in the lifecycle definition). */
+	readonly triage: boolean;
+	/** Auto-accept a READY triage report without waiting for a person. */
+	readonly triageAutoAccept: boolean;
 	readonly backendBase: string;
 	/** Run in each changed backend repo before its push (empty: none). */
 	readonly backendVerifyCmd: string;
@@ -132,6 +142,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 	if (sandbox !== "docker" && sandbox !== "none") throw new Error(`SANDBOX must be docker or none, got ${sandbox}`);
 	const reposDir = resolve(env.REPOS_DIR || join(home, "Documents/work"));
 	const reposFile = (env.REPOS_FILE ?? "").trim();
+	const lifecycle = loadLifecycle(env.LIFECYCLE_FILE, here);
+	const triggers = loadTriggers(env);
 	const repos = reposFile === "" ? [] : loadRepoCatalog(resolve(here, reposFile), reposDir);
 	const clickup = {
 		token: env.CLICKUP_TOKEN ?? "",
@@ -164,6 +176,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		reposFile: reposFile === "" ? "" : resolve(here, reposFile),
 		graphContext: flag(env.GRAPH_CONTEXT, false),
 		graphCommand: (env.CODE_REVIEW_GRAPH_CMD || "code-review-graph").trim(),
+		lifecycle,
+		triggers,
+		triage: flag(env.TRIAGE, false) || phaseDef(lifecycle, "triage")?.enabled === true,
+		triageAutoAccept: flag(env.TRIAGE_AUTO_ACCEPT, false),
 		backendBase: env.BACKEND_BASE || "develop",
 		backendVerifyCmd: env.BACKEND_VERIFY_CMD ?? "",
 		statuses: {

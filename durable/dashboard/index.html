@@ -2847,6 +2847,12 @@
                 </thead>
                 <tbody id="settings-rows"></tbody>
               </table>
+              <div class="bar" style="margin-top: 16px">
+                <h2>Lifecycle</h2>
+                <span class="grow"></span>
+                <span id="lifecycle-note" class="muted"></span>
+              </div>
+              <div id="lifecycle-body" class="muted"></div>
             </section>
             <div id="tab-onboarding" hidden>
               <div class="bar">
@@ -3163,6 +3169,7 @@
       const STATE = {
         queued: ["queued", "warn"],
         running: ["running", "run"],
+        waiting_triage: ["triage ready: accept", "warn"],
         waiting_approval: ["spec ready: approve", "warn"],
         blocked: ["blocked", "bad"],
         in_review: ["PR ready", "ok"],
@@ -3329,6 +3336,95 @@
           return;
         }
         drawSettings();
+        void loadLifecycle();
+      }
+      let lifecycleData = null;
+      async function loadLifecycle() {
+        try {
+          lifecycleData = await api("/api/lifecycle");
+          drawLifecycle();
+        } catch (e) {
+          $("lifecycle-note").textContent = e.message;
+        }
+      }
+      function drawLifecycle() {
+        const d = lifecycleData;
+        if (!d) return;
+        $("lifecycle-note").textContent =
+          `${d.source} · ${d.phases.length} phase(s) · triage ${d.triage.enabled ? "on" : "off"}${d.triage.autoAccept ? " (auto-accept)" : ""} · ${d.rules.length} rule(s)`;
+        const table = el(
+          "table",
+          {},
+          el(
+            "thead",
+            {},
+            el(
+              "tr",
+              {},
+              ...["Phase", "Kind", "Roles", "Gate", "Autonomy"].map((h) =>
+                el("th", {}, h),
+              ),
+            ),
+          ),
+          el(
+            "tbody",
+            {},
+            ...d.phases.map((p) =>
+              el(
+                "tr",
+                {},
+                el("td", {}, `${p.key}: ${p.label}`),
+                el("td", {}, p.kind),
+                el("td", {}, (p.roles || []).join(", ") || "-"),
+                el("td", {}, p.gate ? "yes" : "-"),
+                el(
+                  "td",
+                  {},
+                  p.auto === false ? "waits for a person" : "automatic",
+                ),
+              ),
+            ),
+          ),
+        );
+        const triggerBox = el("div", { style: "margin-top: 8px" });
+        if (!d.triggers.length) {
+          triggerBox.textContent =
+            "No triggers configured (set TRIGGERS_FILE to schedule maintenance work).";
+        } else {
+          triggerBox.append(
+            el(
+              "div",
+              {},
+              ...d.triggers.map((t) =>
+                el(
+                  "div",
+                  {},
+                  `${t.name}: ${t.enabled ? "on" : "off"} ${t.cron || `${t.intervalSeconds}s`} cap ${t.maxPerDay}/day${t.state ? `, last ${t.state.lastResult} (${t.state.count})` : ", never run"}`,
+                ),
+              ),
+            ),
+          );
+          const bar = el("div", { class: "bar" });
+          for (const t of d.triggers)
+            bar.append(
+              el(
+                "button",
+                {
+                  class: "act sm",
+                  type: "button",
+                  onclick: (e) =>
+                    act(e.target, async () => {
+                      await api(`/api/triggers/${encodeURIComponent(t.name)}/run`, {});
+                      flash(`trigger ${t.name} started`);
+                      await loadLifecycle();
+                    }),
+                },
+                `Run ${t.name}`,
+              ),
+            );
+          triggerBox.append(bar);
+        }
+        $("lifecycle-body").replaceChildren(table, triggerBox);
       }
       function drawSettings() {
         const d = lanesData;
@@ -6055,6 +6151,46 @@
           ),
         );
         box.push(buttons);
+        if (t.state === "waiting_triage") {
+          const report = data.files["triage.md"];
+          box.push(
+            el(
+              "div",
+              { class: "approve" },
+              el("h3", {}, "Triage"),
+              el(
+                "p",
+                { class: "muted" },
+                report
+                  ? report.split("\n").slice(0, 8).join(" ")
+                  : "The triage report is not in the run folder.",
+              ),
+              el(
+                "div",
+                { class: "bar", style: "margin-top: 8px" },
+                el(
+                  "button",
+                  {
+                    class: "act primary",
+                    onclick: (e) =>
+                      act(e.target, async () => {
+                        await api(`/api/tickets/${t.id}/accept-triage`, {
+                          by: "you",
+                        });
+                        flash(`triage accepted for ${t.cid}`);
+                      }),
+                  },
+                  "Accept and plan",
+                ),
+                el(
+                  "button",
+                  { class: "act", onclick: post("stop") },
+                  "Close",
+                ),
+              ),
+            ),
+          );
+        }
         if (t.state === "waiting_approval") {
           const docs = ["spec.md", "plan.md"].filter((n) => data.files[n]);
           // The note survives redraws (the panel is rebuilt when the ticket changes, also while you read).

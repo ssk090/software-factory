@@ -194,6 +194,11 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 		const [, area, key, action] = parts;
 
 		if (method === "GET" && area === "overview") return json(res, 200, await overview());
+		if (method === "GET" && area === "lifecycle") return json(res, 200, await factory.lifecycleView());
+		if (method === "POST" && area === "triggers" && key !== undefined && action === "run") {
+			await body(req);
+			return json(res, 200, await factory.runTrigger(id(key), "dashboard").catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
+		}
 		// Onboarding: the setup and its checks. Secrets leave as a mask only.
 		if (area === "setup" && method === "GET") return json(res, 200, await setupView(factory.deps.config));
 		if (area === "setup" && key === "test" && method === "POST") {
@@ -287,6 +292,7 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 					return json(res, 200, await factory.setTicketModels(ticketId, change).catch((e: unknown) => { throw new HttpFail(400, e instanceof Error ? e.message : String(e)); }));
 				}
 				if (action === "approve") return json(res, 200, await factory.approve(ticketId, typeof input.note === "string" ? input.note.slice(0, 20_000) : ""));
+				if (action === "accept-triage") return json(res, 200, await factory.acceptTriage(ticketId, typeof input.by === "string" ? input.by : "you").catch((e: unknown) => { throw new HttpFail(409, e instanceof Error ? e.message : String(e)); }));
 				if (action === "stop") return json(res, 200, (await factory.stop(ticketId), { ok: true }));
 				// Not running, not paused, or the budget is spent: the request conflicts with the ticket's state.
 				const conflict = (error: unknown): never => {
@@ -331,7 +337,7 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 			sprintConfigured: config.clickup.sprintListId !== "" || config.clickup.sprintFolderId !== "",
 			specGate: config.specGate,
 			usage: factory.usage(),
-			phases: PHASES,
+			phases: config.lifecycle.phases.map((p) => ({ phase: p.key, label: p.label })),
 		};
 	};
 	/** The Performance page: this process and the machine, the agents, and their model use. */
@@ -377,10 +383,10 @@ export async function startServer(factory: Factory, options: { dashboardFile: st
 		if (ticket === undefined) return null;
 		const files: Record<string, string | null> = {};
 		const logs = ["route.log", "guard.log", "skills.log", "setup.log", "test-red.log", ...ticket.verify.map((v) => v.log), "pre-push.log"];
-		for (const name of ["spec.md", "plan.md", "tests.md", "blocked.md", "verify-failed.md", "judge.txt", ...new Set([...ticket.reviews.map((r) => r.file), ...(ticket.steps ?? []).filter((s) => s.role === "review").map((s) => `review-${s.round}.md`)]), ...logs]) files[name] = await runFile(ticket, name);
+		for (const name of ["triage.md", "spec.md", "plan.md", "tests.md", "blocked.md", "verify-failed.md", "judge.txt", ...new Set([...ticket.reviews.map((r) => r.file), ...(ticket.steps ?? []).filter((s) => s.role === "review").map((s) => `review-${s.round}.md`)]), ...logs]) files[name] = await runFile(ticket, name);
 		// A running step's usage so far (an ended step carries its own).
 		const steps = await Promise.all((ticket.steps ?? []).map(async (s) => (s.usage == null ? { ...s, usage: await factory.stepUsage(s.conversationId) } : s)));
-		return { ticket: { ...ticket, steps, events: ticket.events ?? [], paused: ticket.paused ?? null }, files, phases: PHASES };
+		return { ticket: { ...ticket, steps, events: ticket.events ?? [], paused: ticket.paused ?? null }, files, phases: factory.deps.config.lifecycle.phases.map((p) => ({ phase: p.key, label: p.label })) };
 	};
 	/**
 	 * The dashboard's state as server-sent events: the overview, and the ticket named by ?ticket=,
