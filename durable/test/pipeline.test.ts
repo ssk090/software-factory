@@ -1161,4 +1161,64 @@ describe("pipeline", { timeout: 600_000 }, () => {
 			await rm(w.root, { recursive: true, force: true });
 		}
 	});
+
+	it("retries a stage once with its schema faults, records the handoff and keeps the Markdown and judge.json", async () => {
+		const w = await world({ badHandoff: "plan" }, { VERIFY_CMD: "test -f README.md" });
+		const factory = await Factory.open(w.deps);
+		try {
+			await factory.start("T-H1", { gate: false });
+			const t = await settle(factory, "T-H1");
+			assert.equal(t.state, "in_review", t.blocked ?? "");
+			assert.ok(t.events.some((e) => e.kind === "handoff" && e.level === "warn" && /plan-1-1: plan-report\.json has schema faults, so the agent fixes it once: files is required/.test(e.text)), t.events.map((e) => e.text).join("\n"));
+			assert.ok(t.events.some((e) => e.kind === "handoff" && /^plan handoff: 1 file\(s\), 1 test\(s\)/.test(e.text)));
+			assert.ok(t.events.some((e) => e.kind === "handoff" && /^code handoff: DONE, 1 file\(s\), tests pass/.test(e.text)));
+			for (const name of ["spec-1-1", "plan-1-1", "test-1-1", "code-1-1", "docs-1-1", "review-1-1", "fix-1-1", "review-2-1", "judge-1-1"]) {
+				assert.ok(t.handoffs?.[name] !== undefined, `handoff recorded for ${name}`);
+			}
+			assert.match(await readFile(join(t.run!, "spec.md"), "utf8"), /AC-1/);
+			assert.match(await readFile(join(t.run!, "plan.md"), "utf8"), /plan: AC-1/);
+			assert.match(await readFile(join(t.run!, "review-1.md"), "utf8"), /VERDICT: FIX/);
+			assert.match(await readFile(join(t.run!, "pr-body.md"), "utf8"), /body/);
+			assert.match(await readFile(join(t.run!, "judge.json"), "utf8"), /"prompt_suggestions"/);
+			assert.equal(await stat(join(t.run!, "judge-report.json")).then(() => true, () => false), false, "judge.json stays the only judge report");
+		} finally {
+			await factory.close();
+			await rm(w.root, { recursive: true, force: true });
+		}
+	});
+
+	it("blocks with the field names when the report is still invalid after the retry", async () => {
+		const w = await world({ badHandoff: "plan", badHandoffStubborn: true });
+		const factory = await Factory.open(w.deps);
+		try {
+			await factory.start("T-H2", { gate: false });
+			const t = await settle(factory, "T-H2");
+			assert.equal(t.state, "blocked");
+			assert.match(t.blocked ?? "", /plan report is not valid \(plan-report\.json\): files is required; tests is required; repos is required/);
+			assert.ok(t.events.some((e) => e.kind === "handoff" && e.level === "warn" && /plan-report\.json has schema faults/.test(e.text)));
+			assert.equal(t.handoffs?.["plan-1-1"], undefined, "an invalid report is not recorded");
+		} finally {
+			await factory.close();
+			await rm(w.root, { recursive: true, force: true });
+		}
+	});
+
+	it("accepts an older run whose reports are only Markdown, with no sidecar files", async () => {
+		const w = await world({ legacyReports: true }, { VERIFY_CMD: "test -f README.md" });
+		const factory = await Factory.open(w.deps);
+		try {
+			await factory.start("T-H3", { gate: false });
+			const t = await settle(factory, "T-H3");
+			assert.equal(t.state, "in_review", t.blocked ?? "");
+			assert.deepEqual(t.reviews.map((r) => r.verdict), ["FIX", "PASS"]);
+			assert.equal(t.handoffs?.["spec-1-1"]?.status, "READY");
+			assert.equal(t.handoffs?.["plan-1-1"]?.testCmd, "");
+			assert.equal(t.handoffs?.["review-1-1"]?.verdict, "FIX");
+			assert.equal(await stat(join(t.run!, "spec-report.json")).then(() => true, () => false), false);
+			assert.equal(await stat(join(t.run!, "plan-report.json")).then(() => true, () => false), false);
+		} finally {
+			await factory.close();
+			await rm(w.root, { recursive: true, force: true });
+		}
+	});
 });
