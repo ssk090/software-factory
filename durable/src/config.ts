@@ -4,6 +4,8 @@ import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type BackendRepo, parseBackends } from "./backends.ts";
+import { type EgressConfig, parseEgressConfig } from "./egress.ts";
+import { loadMcpConfig, type McpConfig } from "./mcp.ts";
 import { type CatalogRepo, loadRepoCatalog } from "./repos.ts";
 
 export type Statuses = {
@@ -41,6 +43,14 @@ export type Config = {
 	readonly graphContext: boolean;
 	/** CODE_REVIEW_GRAPH_CMD: the code-review-graph executable (default: on PATH). */
 	readonly graphCommand: string;
+	/** CONTEXT7=1: agents may call the host-side docs_search tool for current library docs. */
+	readonly context7: boolean;
+	/** CONTEXT7_API_KEY: stays on the factory host, never in a sandbox. */
+	readonly context7Key: string;
+	/** Queries allowed per ticket (default 5). */
+	readonly context7MaxQueries: number;
+	/** Context7 Search endpoint (CONTEXT7_URL, tests point it at a fake server). */
+	readonly context7Url: string;
 	readonly backendBase: string;
 	/** Run in each changed backend repo before its push (empty: none). */
 	readonly backendVerifyCmd: string;
@@ -66,11 +76,21 @@ export type Config = {
 	readonly skillsPath: readonly string[];
 	readonly repoSkillDirs: readonly string[];
 	readonly sandbox: "docker" | "none";
+	/** Network egress policy for ticket containers (SANDBOX_NETWORK, SANDBOX_ALLOWED_DOMAINS). */
+	readonly egress: EgressConfig;
 	readonly sandboxImage: string;
 	readonly sandboxArgs: readonly string[];
 	readonly cacheVolume: string;
 	/** Where the codebase indexes live (state/index, inside the data folder every sandbox sees). */
 	readonly indexDir: string;
+	/** KNOWLEDGE_DIR: a folder or repo docs directory mirrored into the knowledge base. */
+	readonly knowledgeDir: string;
+	/** KNOWLEDGE_AUTO=0: no background folder sync. */
+	readonly knowledgeAuto: boolean;
+	/** Seconds between knowledge folder syncs. */
+	readonly knowledgeSyncSeconds: number;
+	/** MCP connectors (MCP=1, MCP_SERVERS_FILE): allowlisted read-only external context. */
+	readonly mcp: McpConfig;
 	/** INDEX_AUTO=0: never refresh indexes in the background (the commands still work). */
 	readonly indexAuto: boolean;
 	readonly gcDays: number;
@@ -155,8 +175,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 	const home = homedir();
 	const sandbox = (env.SANDBOX || "docker").trim();
 	if (sandbox !== "docker" && sandbox !== "none") throw new Error(`SANDBOX must be docker or none, got ${sandbox}`);
+	const egress = parseEgressConfig(env, sandbox);
 	const reposDir = resolve(env.REPOS_DIR || join(home, "Documents/work"));
 	const reposFile = (env.REPOS_FILE ?? "").trim();
+	const context7Url = (env.CONTEXT7_URL || "https://context7.com/api/v3/search").trim();
+	try {
+		new URL(context7Url);
+	} catch {
+		throw new Error(`CONTEXT7_URL=${context7Url} is not a URL`);
+	}
 	const repos = reposFile === "" ? [] : loadRepoCatalog(resolve(here, reposFile), reposDir);
 	const githubRepo = (env.GITHUB_ISSUES_REPO || env.GH_REPO || "").trim() || originGithubRepo(repo);
 	if (githubRepo !== "" && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(githubRepo)) throw new Error(`GITHUB_ISSUES_REPO=${githubRepo} must be owner/name`);
@@ -191,6 +218,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 		reposFile: reposFile === "" ? "" : resolve(here, reposFile),
 		graphContext: flag(env.GRAPH_CONTEXT, false),
 		graphCommand: (env.CODE_REVIEW_GRAPH_CMD || "code-review-graph").trim(),
+		context7: flag(env.CONTEXT7, false),
+		context7Key: env.CONTEXT7_API_KEY ?? "",
+		context7MaxQueries: Math.max(0, Math.floor(num(env.CONTEXT7_MAX_QUERIES, 5, "CONTEXT7_MAX_QUERIES"))),
+		context7Url,
 		backendBase: env.BACKEND_BASE || "develop",
 		backendVerifyCmd: env.BACKEND_VERIFY_CMD ?? "",
 		statuses: {
@@ -226,11 +257,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 			/\s+/,
 		),
 		sandbox,
+		egress,
 		sandboxImage: env.SANDBOX_IMAGE || "software-factory",
 		sandboxArgs: list(env.SANDBOX_ARGS, /\s+/),
 		cacheVolume: env.CACHE_VOLUME ?? "factory-cache",
 		indexDir: resolve(env.INDEX_DIR || join(dataDir, "state", "index")),
 		indexAuto: flag(env.INDEX_AUTO, true),
+		knowledgeDir: (env.KNOWLEDGE_DIR ?? "").trim() === "" ? "" : resolve(here, (env.KNOWLEDGE_DIR ?? "").trim()),
+		knowledgeAuto: flag(env.KNOWLEDGE_AUTO, true),
+		knowledgeSyncSeconds: Math.max(60, num(env.KNOWLEDGE_SYNC_INTERVAL, 300, "KNOWLEDGE_SYNC_INTERVAL")),
+		mcp: loadMcpConfig(env),
 		gcDays: num(env.GC_DAYS, 14, "GC_DAYS"),
 		clickup,
 		githubIssues: {

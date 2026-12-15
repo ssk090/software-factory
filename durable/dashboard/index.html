@@ -2897,6 +2897,39 @@
                 </thead>
                 <tbody id="settings-rows"></tbody>
               </table>
+              <div class="bar" style="margin-top: 16px">
+                <h2>Knowledge base</h2>
+                <span class="grow"></span>
+                <span id="kb-note" class="muted"></span>
+              </div>
+              <div class="bar">
+                <input
+                  type="text"
+                  id="kb-id"
+                  placeholder="id (e.g. refund-policy)"
+                  aria-label="Document id"
+                />
+                <input
+                  type="text"
+                  id="kb-title"
+                  placeholder="Title (optional)"
+                  aria-label="Document title"
+                />
+                <input
+                  type="file"
+                  id="kb-file"
+                  accept=".md,.markdown,.txt,text/plain,text/markdown"
+                  aria-label="Import a Markdown or text file"
+                />
+                <button class="act primary" id="kb-import">Import document</button>
+              </div>
+              <textarea
+                id="kb-content"
+                rows="4"
+                placeholder="Or paste Markdown or text here"
+                aria-label="Document content"
+              ></textarea>
+              <div id="kb-list" class="muted"></div>
             </section>
             <div id="tab-onboarding" hidden>
               <div class="bar">
@@ -3379,7 +3412,85 @@
           return;
         }
         drawSettings();
+        void loadKnowledge();
       }
+      let kbDocs = [];
+      function drawKnowledge() {
+        const list = $("kb-list");
+        $("kb-note").textContent = `${kbDocs.length} document(s)`;
+        if (kbDocs.length === 0) {
+          list.textContent =
+            "No documents yet. Import Markdown or plain text, or set KNOWLEDGE_DIR to sync a docs folder.";
+          return;
+        }
+        list.replaceChildren(
+          ...kbDocs.map((doc) =>
+            el(
+              "div",
+              { class: "where" },
+              el("strong", {}, doc.id),
+              " ",
+              doc.title,
+              " ",
+              el("span", { class: "muted" }, `(${doc.source})`),
+              " ",
+              el(
+                "button",
+                {
+                  class: "act sm",
+                  onclick: (event) =>
+                    act(event.currentTarget, async () => {
+                      const r = await api("/api/knowledge", {
+                        action: "remove",
+                        id: doc.id,
+                      });
+                      kbDocs = r.documents || [];
+                      drawKnowledge();
+                      flash(`Removed ${doc.id}`);
+                    }),
+                },
+                "Remove",
+              ),
+            ),
+          ),
+        );
+      }
+      async function loadKnowledge() {
+        try {
+          const data = await api("/api/knowledge");
+          kbDocs = data.documents || [];
+          drawKnowledge();
+        } catch (e) {
+          $("kb-note").textContent = e.message;
+        }
+      }
+      $("kb-file").addEventListener("change", async (event) => {
+        const file = event.target.files && event.target.files[0];
+        if (!file) return;
+        $("kb-content").value = await file.text();
+        if (!$("kb-id").value) $("kb-id").value = file.name.replace(/\.[^.]+$/, "");
+      });
+      $("kb-import").addEventListener("click", (event) =>
+        act(event.currentTarget, async () => {
+          const id = $("kb-id").value.trim();
+          const content = $("kb-content").value.trim();
+          if (!content) throw new Error("paste content or choose a file");
+          const action = kbDocs.some((d) => d.id === id) ? "update" : "add";
+          const r = await api("/api/knowledge", {
+            action,
+            id: id || undefined,
+            title: $("kb-title").value.trim() || undefined,
+            content,
+          });
+          kbDocs = r.documents || [];
+          drawKnowledge();
+          $("kb-content").value = "";
+          $("kb-id").value = "";
+          $("kb-title").value = "";
+          $("kb-file").value = "";
+          flash(`Imported ${r.document.id}`);
+        }),
+      );
       function drawSettings() {
         const d = lanesData;
         const coder = fam(laneOf(d, "code")[0]);

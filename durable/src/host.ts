@@ -22,11 +22,15 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { backendCache, backendsDir, backendTree, removeBackendTree } from "./backends.ts";
 import type { Config } from "./config.ts";
+import { createContext7Extension } from "./context7.ts";
 import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, type TicketAttachment, TicketDoc, TicketIndex } from "./docs.ts";
+import { egressEnv, removeEgress } from "./egress.ts";
+
 import { containerName, dockerEnv, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
 import { cellEnv, git, gitIdentity, removeWorktree, useOriginUrl } from "./git.ts";
 import type { GitHost } from "./github.ts";
 import { chain, type Lanes, modelName, parseModel, plannedModels, roles, saveLanes, setModel } from "./lanes.ts";
+import { syncKnowledgeDir } from "./knowledge.ts";
 import { learn } from "./lessons.ts";
 import { createPipeline, duration, type PipelineInput, sumUsage } from "./pipeline.ts";
 import { FactoryAgent } from "./roles.ts";
@@ -110,6 +114,7 @@ export class Factory {
 	private budgetTimer: ReturnType<typeof setInterval> | null = null;
 	private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 	private feedbackTimer: ReturnType<typeof setInterval> | null = null;
+	private knowledgeTimer: ReturnType<typeof setInterval> | null = null;
 	/** When the last human-feedback sweep ran (POLL_INTERVAL between sweeps). */
 	private feedbackAt = 0;	/** Provider session id -> ticket id, for the throttle (filled as steps are looked up). */
 	private readonly sessions = new Map<string, string>();
@@ -150,6 +155,7 @@ export class Factory {
 		const registry = createRegistry();
 		registry.install(CodingTools);
 		registry.install(FactoryAgent);
+		registry.install(createContext7Extension(config, log));
 		registry.install(extension);
 		const SentrySync = deps.sentry === null ? null : createSentrySync({ config, api: deps.sentry, log });
 		if (SentrySync !== null) registry.install(defineExtension({ name: "factory-sentry", tasks: [SentrySync] }));
@@ -170,7 +176,7 @@ export class Factory {
 					const ticket = await read.snapshot(TicketDoc, step.ticketId, envContext);
 					const cid = ticket?.cid ?? step.ticketId;
 					const cell = cellEnv({ cid, slot: step.slot, hooksDir: join(step.run, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity });
-					return envFor({ worktree: step.worktree, run: step.run, cell, container: containerName(config, cid) });
+					return envFor({ worktree: step.worktree, run: step.run, cell, container: containerName(config, cid), env: egressEnv(config.egress, config.dataDir) });
 				},
 				onReport: (error) => log(`pi-durable: ${error instanceof Error ? error.message : String(error)}`),
 			},
@@ -196,6 +202,14 @@ export class Factory {
 			// Once a minute: if a served PR merged or closed, read what people said and learn from it.
 			watched.feedbackTimer = setInterval(() => void watched.checkHumanFeedback().catch((e) => log(`feedback: ${e instanceof Error ? e.message : e}`)), 60_000);
 			watched.feedbackTimer.unref();
+			if (config.knowledgeDir && config.knowledgeAuto) {
+				const sync = () => syncKnowledgeDir(config, config.knowledgeDir, (line) => log(`knowledge: ${line}`))
+					.then((r) => log(`knowledge: synced ${r.slug}: ${r.files} file(s) (${r.added} added, ${r.updated} updated, ${r.removed} removed)`))
+					.catch((e) => log(`knowledge sync: ${e instanceof Error ? e.message : e}`));
+				void sync();
+				watched.knowledgeTimer = setInterval(() => void sync(), config.knowledgeSyncSeconds * 1000);
+				watched.knowledgeTimer.unref();
+			}
 		}
 		return factory;
 	}
@@ -516,6 +530,7 @@ export class Factory {
 		if (worktree !== null) await this.removeTicketTrees(worktree);
 		const name = ticket ? containerName(config, ticket.cid) : null;
 		if (name !== null) await removeContainer(name);
+		if (ticket !== undefined) await removeEgress(config, ticket.cid);
 		await this.root.commit(async (tx) => {
 			const index = await tx.doc(TicketIndex);
 			index.ids = index.ids.filter((x) => x !== ticketId);
@@ -821,6 +836,7 @@ export class Factory {
 			if (pr === "MERGED" && (await git(this.deps.config.repo, "branch", "-q", "-D", ticket.branch)).code === 0) why += ", local branch deleted";
 			const name = containerName(this.deps.config, ticket.cid);
 			if (name !== null) await removeContainer(name);
+			await removeEgress(this.deps.config, ticket.cid);
 			done.push(`removed worktree ${ticket.cid} (${why})`);
 		}
 		await git(this.deps.config.repo, "worktree", "prune");
@@ -831,7 +847,9 @@ export class Factory {
 	async close(): Promise<void> {
 		if (this.budgetTimer !== null) clearInterval(this.budgetTimer);
 		if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
-		if (this.feedbackTimer !== null) clearInterval(this.feedbackTimer);		await this.harness.close(context);
+		if (this.feedbackTimer !== null) clearInterval(this.feedbackTimer);
+		if (this.knowledgeTimer !== null) clearInterval(this.knowledgeTimer);
+		await this.harness.close(context);
 		await this.throttle.flush();
 		if (this.lock !== null) await rm(this.lock, { force: true });
 	}
