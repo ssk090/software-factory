@@ -227,12 +227,15 @@ export type Behaviour = {
 	docsBash?: string;
 	/** Extra bash for the PR summary writer before it answers (e.g. an uncommitted change in the worktree). */
 	summaryBash?: string;
+	/** The spec writer asks for answers: spec.md ends STATUS: NEEDS_INPUT with these questions.json contents. */
+	specNeedsInput?: string;
 	/** Content of RUN_DIR/pr-summary.json written by the PR summary writer. */
 	summaryJson?: string;
 	/** Runtime checker saves RUN_DIR/screenshots/home.png and writes VERDICT: FAIL. */
 	runtimeFail?: boolean;
 	/** Runtime checker saves a named screenshot under RUN_DIR/screenshots. */
 	screenshots?: boolean;
+
 	/** The plan.md TEST_CMD line (the command that proves the tests are red). */
 	testCmd?: string;
 	/** The test writer leaves its test uncommitted: this bash replaces its commit. */
@@ -298,6 +301,7 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		if (prompt.includes("# Agent: spec writer")) behaviour.onSpec?.(messages);
 		if (prompt.includes("# Agent: coder")) behaviour.onCoder?.(messages);
 		if (prompt.includes("# Agent: code reviewer")) behaviour.onReview?.(messages);
+		if (prompt.includes("# Agent: spec writer")) behaviour.onSpec?.(messages);
 		const lastResult = messages.findLast((m) => m.role === "toolResult");
 		// A change asked at the gate, sent to the agent that wrote the file (a later user message).
 		const last = messages.at(-1);
@@ -344,6 +348,7 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			behaviour.onInterrupted?.(text(lastResult));
 			return bash(`echo code >> file.txt && git add file.txt && git commit -qm "code after restart"`);
 		}
+		if (acted && prompt.includes("# Agent: spec writer") && prompt.includes("Answers from the requester")) return write(`${run}/spec.md`, "AC-1: it works\nSTATUS: READY\n");
 		if (docsArgs !== undefined && roleName === (docsArgs.role ?? "spec") && !acted && calledDocs < (docsArgs.times ?? 1)) {
 			const args = { query: docsArgs.query, ...(docsArgs.library ? { library: docsArgs.library } : {}), ...(docsArgs.language ? { language: docsArgs.language } : {}), ...(docsArgs.version ? { version: docsArgs.version } : {}) };
 			return fauxAssistantMessage(fauxToolCall("docs_search", args, { id: `d${messages.length}` }), { stopReason: "toolUse" });
@@ -359,6 +364,10 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 			return write(`${run}/triage.md`, `${status === "NEEDS_INPUT" ? "Which flow should win?" : "Add the requested behaviour."}\nType: ${type}\nRisk: low\nAreas: file.txt\nQuestions: ${status === "NEEDS_INPUT" ? "Which flow should win?" : "none"}\nSize: small\nSTATUS: ${status}\n`);
 		}
 		if (prompt.includes("# Agent: spec writer")) {
+			if (prompt.includes("Answers from the requester")) return write(`${run}/spec.md`, "AC-1: it works\nSTATUS: READY\n");
+			if (behaviour.specNeedsInput !== undefined) {
+				return bash(`${sidecar("spec")}printf '%b' ${JSON.stringify("AC-1: it works\nSTATUS: NEEDS_INPUT\n")} > ${run}/spec.md && printf '%s' ${JSON.stringify(behaviour.specNeedsInput)} > ${run}/questions.json`);
+			}
 			if (acted && needsSidecar("spec")) return write(`${run}/spec-report.json`, reportFor("spec"));
 			return write(`${run}/spec.md`, behaviour.badSpec ? "We are leveraging a robust approach in order to facilitate it.\nSTATUS: READY\n" : "AC-1: it works\nSTATUS: READY\n");
 		}

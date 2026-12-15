@@ -24,11 +24,13 @@ Do this:
    At most 12 nodes. Use the names the code uses. Label the arrows with the AC numbers they prove, when they prove one.
 3. Acceptance criteria: number them AC-1, AC-2, ... Each one is a single observable, testable behaviour (Given / When / Then is fine). Cover the edge cases that matter.
 4. Review your own spec critically. Fix every gap in spec.md.
+4. Review your own spec critically. Fix every gap in spec.md.
    Write RUN_DIR/spec-report.json next to it, valid JSON object only:
    `{"status": "READY|NEEDS_INPUT", "repos": ["repo-name", ...], "acIds": ["AC-1", ...]}`
    `status` matches the last line of spec.md, `repos` names every repository the change touches (empty when none), and `acIds` lists every acceptance criterion id. The factory validates this file before the planner starts; a schema fault returns it to you once with the exact faults, then blocks the ticket.
-5. If an open question blocks safe implementation, make the LAST line of spec.md exactly: STATUS: NEEDS_INPUT, and list the questions above it.
-   Otherwise make the last line exactly: STATUS: READY
+5. If an open question blocks safe implementation, make the LAST line of spec.md exactly: STATUS: NEEDS_INPUT, and list the questions above it. Otherwise make the last line exactly: STATUS: READY.
+
+When a person must decide, write RUN_DIR/questions.json beside spec.md: `[{"id":"q1","question":"...","why":"...","options":[{"key":"a","label":"...","detail":"..."},{"key":"b","label":"..."}],"allowOther":true,"defaultKey":"a"}]`. Give each question 2 to 4 concrete options and set `allowOther` when free text is useful. Read RUN_DIR/answers.md when answers exist and use them.
 
 Do not write a plan. The planner agent does that.
 Reply with one short line when done.

@@ -54,6 +54,7 @@ import { ownsPath, parseTaskGraph, shouldDecompose, validateTaskGraph } from "./
 import { handoffFile, handoffSummary, type Handoff, type HandoffRole, validateHandoff, validateHandoffValue } from "./handoffs.ts";
 import { formatUnneeded, keptOnPurpose, notInPlan, unneededFiles } from "./scope.ts";
 import { formatFindings, redact, scanBranch } from "./secrets.ts";
+import { answersSection, parseQuestions } from "./answers.ts";
 import { askingForChanges, resolveRisk, screenshotSection, withScreenshotSection, type RiskReport } from "./pr.ts";
 import type { GitHost, InlineComment } from "./github.ts";
 import { askJev, describe, startIndex } from "./jev.ts";
@@ -735,7 +736,7 @@ export function createPipeline(deps: PipelineDeps) {
 		const name = `${step.role}-${step.round}-${step.attempt}`;
 		const handle = await runtime.conversation(step.conversationId as ConversationId, context);
 		if (handle === undefined) throw new Blocked(`the conversation of step ${name} is gone`);
-		const { prompt, skills } = await buildPrompt({
+		const builtPrompt = await buildPrompt({
 			here: config.here, role: step.role, round: step.round, cid: ticket.cid, branch, base: config.base, run, worktree, pr: ticket.pr,
 			verifyCmd: config.verifyCmd, portBase: config.cellPortStart + (ticket.slot ?? 0) * config.cellPortSpan,
 			portSpan: config.cellPortSpan, repoSkillDirs: config.repoSkillDirs, skillsPath: config.skillsPath,
@@ -752,6 +753,8 @@ export function createPipeline(deps: PipelineDeps) {
 
 			log: (line) => log(ticket, line),
 		});
+		const { skills } = builtPrompt;
+		const prompt = `${builtPrompt.prompt}${answersSection(ticket.answers ?? [], ticket.questions ?? [])}`;
 		const fullPrompt = step.extra === undefined ? prompt : `${prompt}\n\n${step.extra}`;
 		// What the step got, for the scoreboard: a prompt or model change is then a different attempt.
 		const promptHash = createHash("sha256").update(fullPrompt).digest("hex").slice(0, 12);
@@ -1590,12 +1593,17 @@ export function createPipeline(deps: PipelineDeps) {
 			const spec = await readText(join(ticket.run!, "spec.md"));
 			if (spec.trim() === "") throw new Blocked("spec writer wrote no spec.md");
 			const report = await requireHandoff(task, runtime, context, "spec", 1, stepFor(ticket, "spec", 1)!);
-			const status = report.status === "NEEDS_INPUT" ? "NEEDS_INPUT" : "READY";
+			const questionsText = await readText(join(ticket.run!, "questions.json")).catch(() => "");
+			const parsedQuestions = parseQuestions(questionsText);
+			if (!parsedQuestions.ok) throw new Blocked(`questions.json is invalid: ${parsedQuestions.faults.join("; ")}`);
+			const questions = parsedQuestions.questions;
+			const status = lastLine(spec) === "STATUS: NEEDS_INPUT" || questions.length > 0 || report.status === "NEEDS_INPUT" ? "NEEDS_INPUT" : "READY";
 			if (status === "NEEDS_INPUT") {
-				await commentOnce(runtime, context, ticket, "needs-input", `Spec needs input before coding:\n\n${spec}`, true);
+				const asked = questions.length > 0 ? `\n\nQuestions:\n${questions.map((q) => `- ${q.id}: ${q.question} (${q.options.map((o) => `${o.key}=${o.label}`).join(", ")}${q.allowOther ? ", or other" : ""})`).join("\n")}` : "";
+				await commentOnce(runtime, context, ticket, "needs-input", `Spec needs input before coding:\n\n${spec}${asked}`, true);
 				await setStatus(runtime, context, ticket, config.statuses.blocked);
 				await finish(task, runtime, context, { outcome: "needs_input", pr: null, reason: "the spec writer needs answers" }, (t) => {
-					Object.assign(t, { specStatus: status, state: "blocked", blocked: "the spec has open questions: answer them in the ticket, then run it again", phase: "spec" });
+					Object.assign(t, { specStatus: status, questions, state: "blocked", blocked: questions.length > 0 ? `the spec has ${questions.length} open question(s): answer them in the ticket, then run it again` : "the spec has open questions: answer them in the ticket, then run it again", phase: "spec" });
 				});
 				return;
 			}

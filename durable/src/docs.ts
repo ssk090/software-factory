@@ -68,9 +68,11 @@ export type Revision = {
 export type TicketEvent = {
 	at: number;
 	level: "info" | "warn" | "error";
-	/** run, phase, step, gate, verify, hook, tracker, git, pr, review, control, budget, test */
+	/** run, phase, step, gate, verify, hook, tracker, git, pr, review, control, budget, test, answer, pair, digest */
 	kind: string;
 	text: string;
+	/** The person or process that acted (multiplayer audit). */
+	actor?: string;
 	/** The pipeline phase it happened in. */
 	phase: string;
 	/** The agent step it is about, if any. */
@@ -171,6 +173,13 @@ export type Ticket = {
 	gone?: boolean;
 	/** Paused: the pipeline holds at its next phase and its model requests wait. `reason`: "you" or the budget. */
 	paused: { at: number; reason: string } | null;
+	/** Structured questions in RUN_DIR/questions.json, and the answers given (locked after submit). */
+	questions?: { id: string; question: string; why?: string; options: { key: string; label: string; detail?: string }[]; allowOther?: boolean; defaultKey?: string }[];
+	answers?: { id: string; key?: string; text?: string; by: string; at: number }[];
+	/** Pair mode: one person holds the ticket's workspace until hand back, stop or timeout. */
+	pair?: { at: number; by: string; lastSeen: number } | null;
+	/** Number of pair handoff notes written (RUN_DIR/handoff-N.md). */
+	pairHandoffs?: number;
 	/** Changes you asked for on the spec or the plan at the gate, oldest first. */
 	revisions?: Revision[];
 	/** The gate approves the spec and plan itself: the run goes from the ticket to the PR without you. */

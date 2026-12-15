@@ -30,6 +30,7 @@ import { learnedVerify, lessons } from "./lessons.ts";
 import { SentryClient } from "./sentry.ts";
 import { type ThrottleStatus, usd } from "./throttle.ts";
 import { startServer } from "./server.ts";
+import { addUser, loadUsers, removeUser, ROLES } from "./users.ts";
 import { warmStatus } from "./warm.ts";
 import { ClickUp } from "./tracker.ts";
 
@@ -42,7 +43,6 @@ const USAGE = `usage: ff <command>
   budget <ticket> <usd>      set a ticket's model spend cap (0 = none); raising it resumes a paused ticket
   claims <ticket> [wait|warn]
                              set this ticket's file-claim overlap policy (default from CLAIMS)
-}
   accept <ticket>            accept a READY triage report so the spec starts
   triggers [run <name>]      list scheduled triggers, or run one now
 
@@ -69,6 +69,10 @@ const USAGE = `usage: ff <command>
   docs <command>             knowledge base: list, search <query>, add <file>, update <id> <file>, remove <id>, sync [dir]
 
   gc [days]                  remove worktrees of merged or closed PRs, or idle ones
+  answer <ticket> <qid> <key|text:...>   answer one structured question
+  pair <ticket> [start|show|handback [note]|end]  pair mode workspace and hand back
+  digest [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--audience engineering|product|sales|support]
+  users list | add <name> <viewer|requester|approver|operator|admin> | remove <name>
   auto-merge [on|off|status] turn risk-gated auto-merge off (or on) at once, without a restart
   doctor                     check everything a run needs
   health                     exit 0 when the factory serves (container healthcheck)
@@ -117,6 +121,7 @@ async function call<T>(config: Config, path: string, body?: unknown): Promise<T>
 	const up = await server(config);
 	if (up === null) fail("no factory is serving: start it with ff serve");
 	const headers: Record<string, string> = { "X-Factory-Token": up.token };
+	if (process.env.FACTORY_USER_TOKEN) headers["X-User-Token"] = process.env.FACTORY_USER_TOKEN;
 	if (config.dash.password) headers.Authorization = `Basic ${Buffer.from(`ff:${config.dash.password}`).toString("base64")}`;
 	try {
 		return (await requestJson<T>(body === undefined ? "GET" : "POST", `${up.url}${path}`, { headers, body, tries: 1, timeoutMs: 120_000 })).data;
@@ -535,6 +540,74 @@ async function main() {
 		}
 		case "index":
 			return indexCommand(config, args);
+		case "users": {
+			const sub = args[0] ?? "list";
+			if (sub === "list") {
+				const doc = await loadUsers(config.usersFile);
+				for (const u of doc.users) console.log(`${u.name.padEnd(20)} ${u.role.padEnd(10)} created ${new Date(u.created).toISOString()}`);
+				if (doc.users.length === 0) console.log("no users: AUTH_MODE=local keeps the single-user mode (use ff users add <name> <role>)");
+				return;
+			}
+			if (sub === "add") {
+				const name = args[1], role = args[2];
+				if (!name || !role) fail("usage: ff users add <name> <viewer|requester|approver|operator|admin>");
+				const made = await addUser(config.usersFile, name, role);
+				return console.log(`user ${made.user.name} (${made.user.role}) added. Token (shown once, store it now):\n${made.token}`);
+			}
+			if (sub === "remove") {
+				if (!args[1]) fail("usage: ff users remove <name>");
+				const gone = await removeUser(config.usersFile, args[1]);
+				if (!gone) fail(`no user ${args[1]}`);
+				return console.log(`user ${args[1]} removed`);
+			}
+			fail(`unknown users subcommand ${sub}; use list, add or remove (roles: ${ROLES.join(", ")})`);
+		}
+		case "answer": {
+			const [ref, qid, value] = args;
+			if (!ref || !qid || value === undefined) fail("usage: ff answer <ticket> <question-id> <key|text:...>");
+			const detail = await call<{ ticket: Ticket }>(config, `/api/tickets/${encodeURIComponent(ref)}`);
+			const question = (detail.ticket.questions ?? []).find((q) => q.id === qid);
+			const input = value.startsWith("text:") ? { id: qid, text: value.slice(5) } : question?.options.some((o) => o.key === value) ? { id: qid, key: value } : { id: qid, text: value };
+			const t = await call<Ticket>(config, `/api/tickets/${encodeURIComponent(ref)}/answers`, { answers: [input] });
+			return console.log(`answered ${qid} on ${t.cid}: ${value}`);
+		}
+		case "pair": {
+			const [ref, sub = "start", ...rest] = args;
+			if (!ref) fail("usage: ff pair <ticket> [start|show|handback [note]|end]");
+			if (sub === "handback") {
+				const r = await call<{ handoff: string; files: string[]; resumed: boolean }>(config, `/api/tickets/${encodeURIComponent(ref)}/pair`, { pairAction: "handback", note: rest.join(" ") });
+				return console.log(`handback written: ${r.handoff} (${r.files.length} file(s)${r.resumed ? ", ticket resumed" : ""})`);
+			}
+			if (sub === "end") {
+				await call(config, `/api/tickets/${encodeURIComponent(ref)}/pair`, { pairAction: "end" });
+				return console.log(`pair mode closed on ${ref}`);
+			}
+			const kind = sub === "show" ? "show" : "start";
+			const w = await call<{ worktree: string; run: string; by: string; expiresAt: number; note: string }>(config, `/api/tickets/${encodeURIComponent(ref)}/pair`, { pairAction: kind });
+			return console.log(`pair workspace (${w.by}, until ${new Date(w.expiresAt).toISOString()}):\n  worktree: ${w.worktree}\n  run: ${w.run}\n  ${w.note}`);
+		}
+		case "digest": {
+			let from = "", to = "", audience = "engineering";
+			for (let i = 0; i < args.length; i++) {
+				if (args[i] === "--from" && args[i + 1]) from = args[++i]!;
+				else if (args[i] === "--to" && args[i + 1]) to = args[++i]!;
+				else if (args[i] === "--audience" && args[i + 1]) audience = args[++i]!;
+				else fail("usage: ff digest [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--audience engineering|product|sales|support]");
+			}
+			if (!from) from = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+			if (!to) to = new Date().toISOString().slice(0, 10);
+			if ((await server(config)) !== null) {
+				const r = await call<{ path: string | null; created: boolean; duplicate: boolean; empty: boolean; messageId: string | null; digest: { markdown: string } }>(config, `/api/digest?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&audience=${encodeURIComponent(audience)}`);
+				if (r.empty) return console.log(`no digest: nothing merged or blocked from ${from} to ${to}`);
+				return console.log(`${r.created ? "digest stored" : r.duplicate ? "digest already exists (not posted twice)" : "digest"}: ${r.path}${r.messageId ? ` (${r.messageId})` : ""}\n\n${r.digest.markdown}`);
+			}
+			const factory = await Factory.open(await deps(config, { readOnly: true }));
+			try {
+				const r = await factory.runDigest({ from, to, audience: audience === "product" || audience === "sales" || audience === "support" || audience === "engineering" ? audience : "engineering" });
+				if (r.empty) return console.log(`no digest: nothing merged or blocked from ${from} to ${to}`);
+				return console.log(`${r.created ? "digest stored" : r.duplicate ? "digest already exists (not posted twice)" : "digest"}: ${r.path}${r.messageId ? ` (${r.messageId})` : ""}\n\n${r.digest.markdown}`);
+			} finally { await factory.close(); }
+		}
 		case "auto-merge": {
 			const want = args[0] ?? "status";
 			if (want !== "status" && want !== "on" && want !== "off") fail("usage: ff auto-merge [on|off|status]");
@@ -587,6 +660,7 @@ async function main() {
 			} catch (error) {
 				fail(error instanceof Error ? error.message : String(error));
 			}
+
 
 		case "gc": {
 			if ((await server(config)) !== null) {
