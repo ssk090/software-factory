@@ -197,6 +197,10 @@ export type Behaviour = {
 
 	/** Raw content of judge.json (a test of the judge's parser). */
 	judgeRaw?: string;
+	/** Call the docs_search tool before the role's normal action (spec writer unless role is set). */
+	docsSearch?: { query: string; library?: string; language?: string; version?: string; role?: "spec" | "plan" | "test" | "code" | "docs" | "review" | "fix"; times?: number };
+	/** Called with every request the spec writer's conversation makes. */
+	onSpec?: (messages: readonly Message[]) => void;
 };
 
 /**
@@ -211,10 +215,15 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		const prompt = text(messages.find((m) => m.role === "user"));
 		const run = /RUN_DIR=(\S+)/.exec(prompt)?.[1] ?? "";
 		const round = Number(/ROUND=(\d+)/.exec(prompt)?.[1] ?? "1");
-		const acted = messages.some((m) => m.role === "toolResult");
+		const roleName = prompt.includes("# Agent: spec writer") ? "spec" : prompt.includes("# Agent: planner") ? "plan" : prompt.includes("# Agent: test writer") ? "test"
+			: prompt.includes("# Agent: coder") ? "code" : prompt.includes("# Agent: docs writer") ? "docs" : prompt.includes("# Agent: code reviewer") ? "review" : prompt.includes("# Agent: fixer") ? "fix" : "";
+		const docsArgs = behaviour.docsSearch;
+		const calledDocs = messages.filter((m) => m.role === "assistant" && Array.isArray(m.content) && m.content.some((p: { type?: string; name?: string }) => p.type === "toolCall" && p.name === "docs_search")).length;
+		const acted = messages.filter((m) => m.role === "toolResult").length > calledDocs;
 		const done = (t: string) => fauxAssistantMessage(t);
 		const bash = (command: string) => fauxAssistantMessage(fauxToolCall("bash", { command }, { id: `b${messages.length}` }), { stopReason: "toolUse" });
 		const write = (path: string, content: string) => fauxAssistantMessage(fauxToolCall("write", { path, content }, { id: `w${messages.length}` }), { stopReason: "toolUse" });
+		if (prompt.includes("# Agent: spec writer")) behaviour.onSpec?.(messages);
 		if (prompt.includes("# Agent: coder")) behaviour.onCoder?.(messages);
 		if (prompt.includes("# Agent: code reviewer")) behaviour.onReview?.(messages);
 		const lastResult = messages.findLast((m) => m.role === "toolResult");
@@ -235,6 +244,10 @@ export function fauxAgents(behaviour: Behaviour = {}) {
 		if (interrupted && prompt.includes("# Agent: coder") && !messages.some((m, i) => i < messages.length - 1 && m.role === "toolResult" && m.isError)) {
 			behaviour.onInterrupted?.(text(lastResult));
 			return bash(`echo code >> file.txt && git add file.txt && git commit -qm "code after restart"`);
+		}
+		if (docsArgs !== undefined && roleName === (docsArgs.role ?? "spec") && !acted && calledDocs < (docsArgs.times ?? 1)) {
+			const args = { query: docsArgs.query, ...(docsArgs.library ? { library: docsArgs.library } : {}), ...(docsArgs.language ? { language: docsArgs.language } : {}), ...(docsArgs.version ? { version: docsArgs.version } : {}) };
+			return fauxAssistantMessage(fauxToolCall("docs_search", args, { id: `d${messages.length}` }), { stopReason: "toolUse" });
 		}
 		if (acted) return done(`Done (${messages.filter((m) => m.role === "toolResult").length} tool results).`);
 		if (prompt.includes("# Agent: spec writer")) {

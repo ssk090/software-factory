@@ -152,6 +152,8 @@ export type Ticket = {
 	modelsChosen?: boolean;
 	/** What happened, oldest first (at most MAX_EVENTS). Tickets from before events have none. */
 	events: TicketEvent[];
+	/** Context7 docs_search queries used by this ticket (capped by CONTEXT7_MAX_QUERIES). */
+	docsQueries?: number;
 	created: number;
 	updated: number;
 };

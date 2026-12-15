@@ -22,6 +22,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { backendCache, backendsDir, backendTree, removeBackendTree } from "./backends.ts";
 import type { Config } from "./config.ts";
+import { createContext7Extension } from "./context7.ts";
 import { addEvent, type Issue, SentryInbox, StepDoc, type StepUsage, type Ticket, TicketDoc, TicketIndex } from "./docs.ts";
 import { containerName, dockerEnv, type EnvFactory, nodeEnvWith, reapOrphans, removeContainer } from "./env.ts";
 import { cellEnv, git, gitIdentity, removeWorktree, useOriginUrl } from "./git.ts";
@@ -146,6 +147,7 @@ export class Factory {
 		const registry = createRegistry();
 		registry.install(CodingTools);
 		registry.install(FactoryAgent);
+		registry.install(createContext7Extension(config, log));
 		registry.install(extension);
 		const SentrySync = deps.sentry === null ? null : createSentrySync({ config, api: deps.sentry, log });
 		if (SentrySync !== null) registry.install(defineExtension({ name: "factory-sentry", tasks: [SentrySync] }));

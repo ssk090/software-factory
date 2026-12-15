@@ -33,6 +33,7 @@ import {
 import { backendCache, type BackendPr, backendsDir, backendTree, commitsAhead, plannedRepos, prepareBackend, pushBackend, uncommitted } from "./backends.ts";
 import type { Config } from "./config.ts";
 import { writeTicketContext } from "./context.ts";
+import { createContext7Extension } from "./context7.ts";
 import { addEvent, type JudgeReport, type Revision, StepDoc, type StepRecord, type StepUsage, type Ticket, TicketDoc, type TicketEvent, TicketIndex } from "./docs.ts";
 import { containerName, type EnvFactory, ensureContainer, removeContainer } from "./env.ts";
 import { branchName, cellEnv, currentBranch, type GitIdentity, freezeTests, git, gitOk, head, prepareWorktree, push, run, testsKept, writeGuardHooks } from "./git.ts";
@@ -264,6 +265,7 @@ const unfence = (text: string) => /^\s*```(?:json)?\s*\n([\s\S]*?)\n```\s*$/.exe
 
 export function createPipeline(deps: PipelineDeps) {
 	const { config, tracker, gitHost, lanes, models } = deps;
+	const stepExtensions = [...STEP_EXTENSIONS, createContext7Extension(config, deps.log)];
 	const gatePollMs = deps.gatePollMs ?? 5000;
 	// A waiting phase (the gate, a pause, the queue) sleeps until its next poll or until it is woken:
 	// an approval, a continue or a free slot takes effect at once, not at the next poll.
@@ -603,7 +605,7 @@ export function createPipeline(deps: PipelineDeps) {
 		const name = `${role}-${round}-${attempt}`;
 		await runtime.commit(async (tx, current) => {
 			const conversation = await tx.createConversation({ ownership: { kind: "task", taskId: task.id } });
-			await configure(tx, conversation.id, { model, cwd: worktree, extensions: STEP_EXTENSIONS, tools: null, modelTools: null });
+			await configure(tx, conversation.id, { model, cwd: worktree, extensions: stepExtensions, tools: null, modelTools: null });
 			Object.assign(await tx.doc(StepDoc, conversation.id), { ticketId: ticket.id, name, role, worktree, run, slot: ticket.slot ?? 0 });
 			// The provider session id the step's requests carry: the throttle holds a paused ticket's requests by it.
 			const { sessionId } = await tx.doc(ProviderDoc, conversation.id);
@@ -643,6 +645,7 @@ export function createPipeline(deps: PipelineDeps) {
 			backendBase: config.backendBase,
 			repos: config.repos,
 			context: config.repos.length > 0,
+			context7: config.context7,
 			log: (line) => log(ticket, line),
 		});
 		// What the step got, for the scoreboard: a prompt or model change is then a different attempt.
