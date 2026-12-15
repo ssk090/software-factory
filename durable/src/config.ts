@@ -3,6 +3,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type BackendRepo, parseBackends } from "./backends.ts";
+import { type EgressConfig, parseEgressConfig } from "./egress.ts";
 import { type CatalogRepo, loadRepoCatalog } from "./repos.ts";
 
 export type Statuses = {
@@ -73,6 +74,8 @@ export type Config = {
 	readonly skillsPath: readonly string[];
 	readonly repoSkillDirs: readonly string[];
 	readonly sandbox: "docker" | "none";
+	/** Network egress policy for ticket containers (SANDBOX_NETWORK, SANDBOX_ALLOWED_DOMAINS). */
+	readonly egress: EgressConfig;
 	readonly sandboxImage: string;
 	readonly sandboxArgs: readonly string[];
 	readonly cacheVolume: string;
@@ -138,6 +141,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 	const home = homedir();
 	const sandbox = (env.SANDBOX || "docker").trim();
 	if (sandbox !== "docker" && sandbox !== "none") throw new Error(`SANDBOX must be docker or none, got ${sandbox}`);
+	const egress = parseEgressConfig(env, sandbox);
 	const reposDir = resolve(env.REPOS_DIR || join(home, "Documents/work"));
 	const reposFile = (env.REPOS_FILE ?? "").trim();
 	const context7Url = (env.CONTEXT7_URL || "https://context7.com/api/v3/search").trim();
@@ -217,6 +221,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, here = resolve(
 			/\s+/,
 		),
 		sandbox,
+		egress,
 		sandboxImage: env.SANDBOX_IMAGE || "software-factory",
 		sandboxArgs: list(env.SANDBOX_ARGS, /\s+/),
 		cacheVolume: env.CACHE_VOLUME ?? "factory-cache",

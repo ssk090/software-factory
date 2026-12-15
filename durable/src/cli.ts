@@ -12,6 +12,7 @@ import type { Ticket } from "./docs.ts";
 import { git, run, useOriginUrl } from "./git.ts";
 import { GitHubCli } from "./github.ts";
 import { context7Doctor } from "./context7.ts";
+import { egressDoctor } from "./egress.ts";
 import { Factory, type HostDeps, type Scoreboard } from "./host.ts";
 import { requestJson } from "./http.ts";
 import { writeIndexCatalog } from "./index/catalog.ts";
@@ -280,6 +281,8 @@ async function doctor(config: Config) {
 		(await run("docker", ["info"])).code === 0 ? ok("docker") : no("Docker is not running (or set SANDBOX=none)");
 		(await run("docker", ["image", "inspect", config.sandboxImage])).code === 0 ? ok(`sandbox image ${config.sandboxImage}`) : no(`no image ${config.sandboxImage}: docker build -t ${config.sandboxImage} .`);
 	} else warn("SANDBOX=none: agents' commands run unconfined on this machine");
+	const egress = egressDoctor(config);
+	egress.ok ? ok(egress.text) : warn(egress.text);
 	const lanes = await loadLanes(process.env.LANES_FILE || join(config.here, "durable", "lanes.json"));
 	const models = builtinModels();
 	let coder: string | null = null;

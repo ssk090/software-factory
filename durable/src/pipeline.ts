@@ -35,6 +35,7 @@ import type { Config } from "./config.ts";
 import { writeTicketContext } from "./context.ts";
 import { createContext7Extension } from "./context7.ts";
 import { addEvent, type JudgeReport, type Revision, StepDoc, type StepRecord, type StepUsage, type Ticket, TicketDoc, type TicketEvent, TicketIndex } from "./docs.ts";
+import { egressEnv, prepareEgress, removeEgress } from "./egress.ts";
 import { containerName, type EnvFactory, ensureContainer, removeContainer } from "./env.ts";
 import { branchName, cellEnv, currentBranch, type GitIdentity, freezeTests, git, gitOk, head, prepareWorktree, push, run, testsKept, writeGuardHooks } from "./git.ts";
 import { writeIndexCatalog } from "./index/catalog.ts";
@@ -319,8 +320,10 @@ export function createPipeline(deps: PipelineDeps) {
 		}, context);
 	const finish = async (task: T, runtime: R, context: Context, result: PipelineResult, edit: Edit) => {
 		// The ticket's sandbox container goes with its run (a later run makes a new one).
-		const name = container(await ticketOf(task, runtime, context));
+		const endedTicket = await ticketOf(task, runtime, context);
+		const name = container(endedTicket);
 		if (name !== null) await removeContainer(name);
+		await removeEgress(config, endedTicket.cid);
 		await runtime.commit(async (tx) => {
 			await editTicket(tx, task.input.ticketId, (ticket) => {
 				edit(ticket);
@@ -347,8 +350,10 @@ export function createPipeline(deps: PipelineDeps) {
 	const paths = (ticket: Ticket) => ({ run: ticket.run!, worktree: ticket.worktree!, branch: ticket.branch! });
 	const log = (ticket: Ticket, line: string) => deps.log(`${ticket.cid} ${line}`);
 	const container = (ticket: Ticket) => containerName(config, ticket.cid);
-	const cell = (ticket: Ticket) =>
-		cellEnv({ cid: ticket.cid, slot: ticket.slot ?? 0, hooksDir: join(ticket.run!, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity: deps.identity });
+	const cell = (ticket: Ticket) => ({
+		...cellEnv({ cid: ticket.cid, slot: ticket.slot ?? 0, hooksDir: join(ticket.run!, "git-hooks"), portStart: config.cellPortStart, portSpan: config.cellPortSpan, identity: deps.identity }),
+		...egressEnv(config.egress, config.dataDir),
+	});
 
 	/** Record an event on the ticket in a commit of its own (for effects outside the session). */
 	const note = (runtime: R, context: Context, ticketId: string, event: Pick<TicketEvent, "kind" | "text"> & Partial<TicketEvent>) =>
@@ -1165,10 +1170,12 @@ export function createPipeline(deps: PipelineDeps) {
 			if (name !== null) {
 				// Backend worktrees and their clones, at the same paths inside (their .git files point into the clones).
 				const backendMounts = caches.length === 0 ? [] : [backendsDir(ticket.worktree!), ...caches].flatMap((dir) => ["-v", `${dir}:${dir}`]);
+				const egress = await prepareEgress(config, ticket.cid, (line) => log(ticket, line));
 				await ensureContainer({
 					name, image: config.sandboxImage, worktree: ticket.worktree!, run: ticket.run!,
 					gitDir: await gitOk(config.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"),
 					cacheVolume: config.cacheVolume, extraArgs: [...backendMounts, ...config.sandboxArgs],
+					...(egress ? { network: egress.network, env: egress.env } : {}),
 					index: { dir: config.indexDir, scope: indexScope(ticket.cid) },
 				});
 			}
@@ -1797,8 +1804,10 @@ export function createPipeline(deps: PipelineDeps) {
 		// Stop (ff stop, or the dashboard): owned step conversations are aborted first, bottom-up.
 		abort: async (task, runtime, context) => {
 			wake(); // a slot is free: queued tickets look now
-		const container_ = container(await ticketOf(task as T, runtime as R, context));
+		const abortedTicket = await ticketOf(task as T, runtime as R, context);
+		const container_ = container(abortedTicket);
 			if (container_ !== null) await removeContainer(container_);
+			await removeEgress(config, abortedTicket.cid);
 			await runtime.commit(async (tx) => {
 				await editTicket(tx, task.input.ticketId, (t) => {
 					t.state = "stopped";
