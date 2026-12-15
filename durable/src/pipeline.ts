@@ -643,6 +643,7 @@ export function createPipeline(deps: PipelineDeps) {
 			backendBase: config.backendBase,
 			repos: config.repos,
 			context: config.repos.length > 0,
+			attachments: ticket.attachments ?? [],
 			log: (line) => log(ticket, line),
 		});
 		// What the step got, for the scoreboard: a prompt or model change is then a different attempt.
@@ -1189,6 +1190,7 @@ export function createPipeline(deps: PipelineDeps) {
 				await nap(gatePollMs, runtime.signal, ticket.id);
 				return;
 			}
+			await commentOnce(runtime, context, ticket, "gate-approved", `Spec approved; building now.${ticket.approved.note ? `\n\nNote: ${ticket.approved.note}` : ""}`);
 			// Your comments go to the coder: fetch them again.
 			const { ticket: md, comments } = await tracker.fetch(ticket.id);
 			await writeFile(join(ticket.run!, "ticket.md"), md);
@@ -1641,7 +1643,7 @@ export function createPipeline(deps: PipelineDeps) {
 			// A deleted ticket: say so plainly, and do not post to it (every call would fail the same way).
 			const gone = error instanceof TicketGone;
 			const reason = gone
-				? `${error.message}${ticket.source ? ": make a new one with New ClickUp ticket (or Fix this on the Sentry issue)" : ": restore it in ClickUp, then Run again, or Remove it"}`
+				? `${error.message}${ticket.source?.kind === "sentry" ? ": make a new one with New ClickUp ticket (or Fix this on the Sentry issue)" : ticket.source?.kind === "prompt" ? ": create a new prompt ticket, or Remove it from the runs list" : ticket.source?.kind === "github" ? ": reopen the issue, or Remove it from the runs list" : ": restore it in ClickUp, then Run again, or Remove it"}`
 				: error instanceof Error ? error.message : String(error);
 			deps.log(`${ticket.cid} FAIL in ${phase}: ${reason}`);
 			if (!gone) {

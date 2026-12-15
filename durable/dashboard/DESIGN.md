@@ -107,6 +107,8 @@ Each row says which shadcn component the class stands for, so a future port is m
 | `.banner` | Alert (warning) | the budget is spent; above everything on the page |
 | `.notice` | Alert (warning), inline | the ticket is paused, why, and what happens next |
 | `.chip.sm` | Badge, small | inside dense rows (steps, log levels) |
+| `#prompt-box` | Card + Input + Textarea + File input + Checkbox + Button | the prompt ticket composer under Factory runs: optional title, multiple image/file attachments, "Also create in ClickUp", text, and a note saying whether the spec and lane code models accept images |
+| `#github-rows` | Table | open GitHub issues assigned to you under My sprint, with labels, factory state and Plan spec / Open |
 
 ### Status vocabulary
 | Ticket state | Badge | Text |
