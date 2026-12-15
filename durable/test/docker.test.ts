@@ -196,4 +196,29 @@ describe("pipeline in the docker sandbox", { skip: (!docker || process.env.SF_DO
 			await rm(w.root, { recursive: true, force: true });
 		}
 	});
+
+	it("verifies the branch in a fresh verifier container and removes it and the temporary worktree", async () => {
+		const w = await scratchRepo(homedir());
+		const config = testConfig(w.repo, w.data, { SANDBOX: "docker", SANDBOX_IMAGE: process.env.SANDBOX_TEST_IMAGE || "software-factory", CACHE_VOLUME: "", VERIFY_CMD: "test -f README.md" });
+		const { models } = fauxAgents();
+		const factory = await Factory.open({ config, models, lanes, tracker: new FakeTracker(), gitHost: new FakeGitHost(), sentry: null, log: () => {}, admitPollMs: 50 });
+		try {
+			await factory.start("T-FVD", { gate: false });
+			const id = (await factory.ticket("T-FVD"))!.taskId as TaskId;
+			await factory.harness.waitForTask(id, BACKGROUND_CONTEXT);
+			const t = (await factory.ticket("T-FVD"))!;
+			assert.equal(t.state, "in_review", t.blocked ?? "");
+			assert.match(await readFile(join(t.run!, "verify-fresh-2.log"), "utf8"), /^$/);
+			assert.ok(t.events.some((e) => /Fresh verifier passed in .*verify-fresh-2\.log/.test(e.text)));
+			assert.throws(() => execFileSync("docker", ["inspect", "factory-verify-t-fvd-2"], { stdio: "ignore" }), "the fresh verifier container was removed");
+		} finally {
+			await factory.close();
+			await removeContainer("factory-t-fvd");
+			await rm(w.root, { recursive: true, force: true }).catch((error: NodeJS.ErrnoException) => {
+				if (error.code !== "EACCES" && error.code !== "EPERM") throw error;
+				const parent = dirname(w.root);
+				execFileSync("docker", ["run", "--rm", "--entrypoint", "rm", "-v", `${parent}:${parent}`, process.env.SANDBOX_TEST_IMAGE || "software-factory", "-rf", w.root]);
+			});
+		}
+	});
 });
